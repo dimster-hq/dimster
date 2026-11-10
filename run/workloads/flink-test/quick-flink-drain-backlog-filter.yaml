@@ -1,0 +1,46 @@
+# Drains one backlog twice through Flink: once with a pass-through query and
+# once with a filter that keeps about 5% of the clicks (purchases and
+# add-to-carts). The pass-through drain ends on its record count (endedBy
+# RECORDS). The filtered drain never reaches that count, so it ends
+# drainIdleSeconds after its last message, with the drain's end at that last
+# message (endedBy IDLE). See docs/modes/drain-backlog.md#filtered-drains.
+#
+# The backlog is built once and drained by both test points (reuseBacklog):
+# the Flink query is a drain-side setting.
+#
+# Needs an environment with a flink block (see docs/concepts/flink.md).
+name: Quick Flink drain backlog - filtered
+
+engineConfig:
+  cooldownMinutes: 0
+
+drainBacklogConfig:
+  backlogSizeGB: 0.5
+  buildRate: 50000
+  backlogProducerRate: 0
+  sampleRateMillis: 5000
+  # Matches are spread through the input, so gaps between output records are short.
+  drainIdleSeconds: 15
+  drainTimeoutMinutes: 5
+  reuseBacklog: true
+
+baseWorkload:
+  topics: 1
+  partitionsPerTopic: 2
+  producersPerTopic: 1
+  consumerGroupsPerTopic: 1
+  consumersPerGroup: 1
+  dataset:
+    preset: clicks
+    format: AVRO
+  flink:
+    parallelism: 2
+    sql: SELECT * FROM source
+
+scenarios:
+  - name: flink-filter
+    label: [pass-through, "purchases and add-to-carts"]
+    flink:
+      sql:
+        - SELECT * FROM source
+        - SELECT * FROM source WHERE event_type IN ('purchase', 'add_to_cart')

@@ -29,7 +29,30 @@ Stats are collected at `sampleRateMillis` intervals throughout the drain phase, 
 
 ### With a Flink SQL stage
 
-With a `baseWorkload.flink` block, the backlog builds on the input topics with no Flink job running. At the drain phase the consumers start on the output topics, then the Flink job starts, and the drain time is measured from when the job runs: it covers Flink processing the backlog plus the consumers reading its output. The drain counts one output record per input record, so the query must not filter; a filter keeps the drain going until `drainTimeoutMinutes`. See [Flink SQL Stage](../concepts/flink.md#drain-backlog-mode).
+With a `baseWorkload.flink` block, the backlog builds on the input topics with no Flink job running. At the drain phase the consumers start on the output topics, then the Flink job starts, and the drain time is measured from when the job runs: it covers Flink processing the backlog plus the consumers reading its output. The drain counts one output record per input record, so a filtering query needs `drainIdleSeconds` (see [Filtered drains](#filtered-drains)). See [Flink SQL Stage](../concepts/flink.md#drain-backlog-mode).
+
+### Filtered drains
+
+A drain normally ends when the consumers have received one record per record sent, per consumer group. A filter (such as a Flink query's `WHERE` clause) means the consumers receive fewer than that, so the drain never reaches the count and runs until `drainTimeoutMinutes`.
+
+Set `drainIdleSeconds` for these drains. The drain then also ends once no message has reached the consumers for that many seconds. Its end is dated back to the last message received (to within the 500 ms the engine polls at), so the idle wait isn't part of the drain time. Drains still end on the count when they reach it, so the setting does nothing to an unfiltered drain.
+
+Things to know:
+
+- **The drain time runs to the last record that passed the filter.** If the filter drops the end of the input, the time spent reading past it isn't counted. Without Flink, the drain also starts at the first record received, so a filtered-out start of the input isn't counted either. This matters most for clustered data (for example `bucket < N` on a field written in runs), where whole stretches of the input match nothing.
+- **Set it above the longest quiet gap the drain can have:** a run of filtered-out records, a Flink restart or checkpoint stall, a consumer rebalance. A gap longer than `drainIdleSeconds` ends the drain early. The engine warns when a Flink job restarted during a drain that ended this way.
+- **Every drain waits that long after its last message** before the next step, outside the measured time.
+- **It requires paused producers** (`backlogProducerRate: 0`). With producers running, messages keep arriving and the drain never goes idle.
+- **A drain where no message arrives at all** ends after `drainIdleSeconds` with a duration of 0, and a warning in the log.
+
+While such a drain runs, the period log's `backlog` column (sent minus received) counts the filtered-out records too, so it doesn't reach 0. Results record how each drain ended in `drain.endedBy`: `RECORDS`, `IDLE` or `TIMEOUT`. The drain table marks idle and timed-out drains.
+
+```yaml
+drainBacklogConfig:
+  backlogSizeGB: 10
+  drainIdleSeconds: 30     # end 30s after the last message
+  drainTimeoutMinutes: 30  # still a bound in case the drain stalls
+```
 
 ## drainBacklogConfig Fields
 
@@ -40,6 +63,7 @@ With a `baseWorkload.flink` block, the backlog builds on the input topics with n
 | `backlogProducerRate` | 0       | Producer rate during drain (0 = pause producers)                          |
 | `sampleRateMillis` | 10000   | Stats sampling interval in milliseconds                                   |
 | `drainTimeoutMinutes` | 0       | Bound the time the test will run (0 unlimited)                            |
+| `drainIdleSeconds` | 0       | Also end the drain after this many seconds without a message, at the last message received (0 off). For filtered drains; requires `backlogProducerRate: 0`. See [Filtered drains](#filtered-drains). |
 | `warmup` | false   | Run the workload's first test point once before it, unrecorded; see [Warm-up](#warm-up). Workload-level only: not settable in scenarios. |
 | `reuseBacklog` | false   | Drain one backlog in several test points; see [Reusing a backlog](#reusing-a-backlog). Not sweepable. |
 | `reuseTopic` | false   | Keep backlogs on the cluster and drain them in any later test point, workload or run with the same build settings; see [Keeping backlogs across workloads and runs](#keeping-backlogs-across-workloads-and-runs). Not sweepable. |
@@ -141,7 +165,7 @@ Building a large backlog can take far longer than draining it, and many sweeps o
   - `classicConsumerConfig`
   - `shareConsumerConfig`
 - the Flink stage (`flink`)
-- `drainTimeoutMinutes` and `sampleRateMillis`
+- `drainTimeoutMinutes`, `drainIdleSeconds` and `sampleRateMillis`
 - scenario labels and repeats
 
 Any other difference means the backlog is rebuilt. That covers topics, partitions, message size, dataset, producers, `producerConfig`, topic config, replication factor, `backlogSizeGB`, `buildRate` and `consumerGroupsPerTopic`. Those settings shape what is on disk, so changing them is a different backlog.
@@ -273,7 +297,7 @@ Broker config isn't part of the build settings, so a kept backlog is drained wha
 
 The output includes:
 
-- **Time to drain** -- Total elapsed time to consume the backlog.
+- **Time to drain** -- Total elapsed time to consume the backlog, and what ended the drain (`endedBy`: `RECORDS`, `IDLE` or `TIMEOUT`).
 - **Consumer throughput** -- Messages/sec and MB/s during the drain phase.
 - **Drain rate over time** -- Time series showing how consumer throughput varies as the backlog shrinks.
 - **Disk reads** -- Bytes read from disk during the drain, and as a share of the bytes drained, in the charts (measured by the end-of-run metrics export).

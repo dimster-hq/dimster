@@ -20,6 +20,17 @@ public class DrainBacklogConfig {
     public int drainTimeoutMinutes = 0;
 
     /**
+     * End the drain once no message has reached the consumers for this many
+     * seconds, with the drain's end at the last message received. For drains
+     * whose consumers receive fewer records than were sent (a filtering Flink
+     * query, a broker-side filter), which never reach the expected count.
+     * Must exceed the longest gap between messages the drain can have (e.g.
+     * a run of filtered-out records, a Flink restart). 0 disables it.
+     * Requires paused producers (backlogProducerRate 0). See {@link DrainCompletion}.
+     */
+    public int drainIdleSeconds = 0;
+
+    /**
      * Run the workload's first test point once before it, unrecorded (a test
      * point 0 that is in no result), so the first recorded drain does not run
      * on cold client and broker JVMs. Workload-level only: not settable in
@@ -50,4 +61,18 @@ public class DrainBacklogConfig {
      * and its preferred leader. Workload-level only.
      */
     public int settleTimeoutMinutes = 10;
+
+    /** Validates a fully resolved test point's config. */
+    public void validate(String scenarioName) {
+        if (drainIdleSeconds < 0) {
+            throw new IllegalArgumentException("Scenario '%s': drainBacklogConfig.drainIdleSeconds cannot be negative (got %d)"
+                    .formatted(scenarioName, drainIdleSeconds));
+        }
+        // Records keep arriving while producers run, so the drain would never go idle.
+        if (drainIdleSeconds > 0 && backlogProducerRate > 0) {
+            throw new IllegalArgumentException(("Scenario '%s': drainBacklogConfig.drainIdleSeconds requires"
+                    + " backlogProducerRate 0 (got %d): with producers running the drain never goes idle")
+                    .formatted(scenarioName, backlogProducerRate));
+        }
+    }
 }

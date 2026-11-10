@@ -30,6 +30,9 @@ public class DrainBacklogDimensions {
     /** Maximum time to wait for drain to complete (minutes). 0 means no limit. */
     public List<Integer> drainTimeoutMinutes;
 
+    /** Seconds without a message after which the drain ends. 0 disables it. */
+    public List<Integer> drainIdleSeconds;
+
     /**
      * Validate that all non-null, multi-element lists have the same length.
      * Call this before resolving against defaults so that mismatches between
@@ -50,6 +53,8 @@ public class DrainBacklogDimensions {
         n = checkField(scenarioName, "sampleRateMillis", sampleRateMillis, n, firstField);
         if (n > 1 && firstField == null) firstField = "sampleRateMillis";
         n = checkField(scenarioName, "drainTimeoutMinutes", drainTimeoutMinutes, n, firstField);
+        if (n > 1 && firstField == null) firstField = "drainTimeoutMinutes";
+        n = checkField(scenarioName, "drainIdleSeconds", drainIdleSeconds, n, firstField);
     }
 
     private static int checkField(String scenarioName, String fieldName, List<?> list,

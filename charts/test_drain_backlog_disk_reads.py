@@ -67,5 +67,23 @@ class BuildCellTest(unittest.TestCase):
         self.assertEqual(charts.build_cell({"buildDurationMs": 0, "reusedTopic": True}), "kept topic")
 
 
+class DrainCellTest(unittest.TestCase):
+    """The drain time says when the drain did not end on its record count."""
+
+    def test_a_drain_that_ended_on_its_count_shows_the_time(self):
+        self.assertEqual(charts.drain_cell({"drainDurationMs": 72_400, "endedBy": "RECORDS"}), "72.4s")
+
+    def test_results_from_before_endedBy_show_the_time(self):
+        self.assertEqual(charts.drain_cell({"drainDurationMs": 72_400}), "72.4s")
+
+    def test_an_idle_end_is_timed_to_the_last_message(self):
+        self.assertEqual(charts.drain_cell({"drainDurationMs": 72_400, "endedBy": "IDLE"}),
+                         "72.4s (to last message)")
+
+    def test_a_timed_out_drain_says_so(self):
+        self.assertEqual(charts.drain_cell({"drainDurationMs": 600_000, "endedBy": "TIMEOUT"}),
+                         "600.0s (timed out)")
+
+
 if __name__ == "__main__":
     unittest.main()

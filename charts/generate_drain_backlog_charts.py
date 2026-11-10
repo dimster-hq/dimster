@@ -393,6 +393,19 @@ def build_cell(drain):
     return f"{built} (warm-up drained it first)" if drain.get("drainedByWarmUp") else built
 
 
+def drain_cell(drain):
+    """Drain time, noting a drain that did not end on its record count:
+    one ended after drainIdleSeconds without a message (timed to the last
+    message received) or one that timed out (not drained, so a lower bound)."""
+    drained = f'{round(drain.get("drainDurationMs", 0) / 1000, 1)}s'
+    ended_by = drain.get("endedBy")
+    if ended_by == "IDLE":
+        return f"{drained} (to last message)"
+    if ended_by == "TIMEOUT":
+        return f"{drained} (timed out)"
+    return drained
+
+
 def disk_cell(reading):
     """Bytes read from disk during the drain and their share of the bytes drained."""
     if reading is None:
@@ -425,7 +438,7 @@ def drain_rows_table(first_heading, rows):
             f'<td>{d.get("backlogMessages", 0):,}</td>'
             f'<td>{round(d.get("backlogSizeBytes", 0) / 1_000_000):,} MB</td>'
             f'<td>{build_cell(d)}</td>'
-            f'<td>{round(d.get("drainDurationMs", 0) / 1000, 1)}s</td>'
+            f'<td>{drain_cell(d)}</td>'
             f'<td>{disk_cell(reading)}</td>'
             f'<td>{"paused" if d.get("backlogProducerRate", 0) <= 0 else str(d.get("backlogProducerRate")) + " msg/s"}</td>'
             f'<td>{wc.get("partitionsPerTopic", "")}</td>'

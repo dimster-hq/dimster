@@ -107,7 +107,8 @@ public class ScenarioExpander {
                   .append(", backlogProducerRate=").append(drainBacklogConfig.backlogProducerRate)
                   .append(", buildRate=").append(drainBacklogConfig.buildRate)
                   .append(", sampleRateMillis=").append(drainBacklogConfig.sampleRateMillis)
-                  .append(", drainTimeoutMinutes=").append(drainBacklogConfig.drainTimeoutMinutes);
+                  .append(", drainTimeoutMinutes=").append(drainBacklogConfig.drainTimeoutMinutes)
+                  .append(", drainIdleSeconds=").append(drainBacklogConfig.drainIdleSeconds);
             }
             if (runConfig != null) {
                 sb.append("\n    Run: testDurationMinutes=").append(runConfig.testDurationMinutes)
@@ -335,12 +336,14 @@ public class ScenarioExpander {
         List<Integer> drainBuildRate = null;
         List<Integer> drainSampleRate = null;
         List<Integer> drainTimeout = null;
+        List<Integer> drainIdle = null;
         if (drainDefaults != null) {
             drainBacklogSize = resolveDouble(drainDims != null ? drainDims.backlogSizeGB : null, drainDefaults.backlogSizeGB);
             drainProducerRate = resolve(drainDims != null ? drainDims.backlogProducerRate : null, drainDefaults.backlogProducerRate);
             drainBuildRate = resolve(drainDims != null ? drainDims.buildRate : null, drainDefaults.buildRate);
             drainSampleRate = resolve(drainDims != null ? drainDims.sampleRateMillis : null, drainDefaults.sampleRateMillis);
             drainTimeout = resolve(drainDims != null ? drainDims.drainTimeoutMinutes : null, drainDefaults.drainTimeoutMinutes);
+            drainIdle = resolve(drainDims != null ? drainDims.drainIdleSeconds : null, drainDefaults.drainIdleSeconds);
         }
 
         // Validate explore dimensions internally before resolving against defaults.
@@ -415,7 +418,8 @@ public class ScenarioExpander {
                 msgSize, rate, rateSchedule, datasets, keyDist, keyDistSkew, consType, procMsMin, procMsMax,
                 procParallelism);
         if (drainDefaults != null) {
-            n = maxLength(n, drainBacklogSize, drainProducerRate, drainBuildRate, drainSampleRate, drainTimeout);
+            n = maxLength(n, drainBacklogSize, drainProducerRate, drainBuildRate, drainSampleRate, drainTimeout,
+                    drainIdle);
         }
         if (exploreDefaults != null) {
             n = maxLength(n, explPercentile, explThresholdMs, explSustainLeniency, explPublishDelay,
@@ -482,6 +486,7 @@ public class ScenarioExpander {
             validate(effectiveName, n, "drainBacklogConfig.buildRate", drainBuildRate);
             validate(effectiveName, n, "drainBacklogConfig.sampleRateMillis", drainSampleRate);
             validate(effectiveName, n, "drainBacklogConfig.drainTimeoutMinutes", drainTimeout);
+            validate(effectiveName, n, "drainBacklogConfig.drainIdleSeconds", drainIdle);
         }
         if (exploreDefaults != null) {
             validate(effectiveName, n, "exploreConfig.e2eLatencyPercentile", explPercentile);
@@ -556,7 +561,9 @@ public class ScenarioExpander {
                 pointDrainConfig.buildRate = get(drainBuildRate, i);
                 pointDrainConfig.sampleRateMillis = get(drainSampleRate, i);
                 pointDrainConfig.drainTimeoutMinutes = get(drainTimeout, i);
+                pointDrainConfig.drainIdleSeconds = get(drainIdle, i);
                 pointDrainConfig.warmup = drainDefaults.warmup;
+                pointDrainConfig.validate(effectiveName);
             }
 
             // Build a fully resolved RunConfig for this test point
@@ -644,6 +651,9 @@ public class ScenarioExpander {
         if (flink != null) {
             merged = flink.applyConsumerDefaults(merged);
             flink.applySourceDefaults(merged);
+        }
+        if (drainDefaults != null) {
+            drainDefaults.validate("default");
         }
         return new TestPoint(
                 "default", 0, 1, label, 0, 1,

@@ -62,7 +62,7 @@ public final class BacklogReuse {
 
     /** DrainBacklogConfig fields that only affect the drain. */
     static final Set<String> DRAIN_SIDE_DRAIN_FIELDS = Set.of(
-            "sampleRateMillis", "drainTimeoutMinutes", "backlogProducerRate",
+            "sampleRateMillis", "drainTimeoutMinutes", "drainIdleSeconds", "backlogProducerRate",
             // Workload-level settings, not properties of the backlog.
             "warmup", "reuseBacklog", "reuseTopic", "settleTimeoutMinutes");
 

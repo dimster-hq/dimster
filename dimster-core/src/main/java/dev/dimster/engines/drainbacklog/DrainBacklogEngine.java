@@ -312,10 +312,10 @@ public class DrainBacklogEngine extends BaseEngine {
             // consumers are already waiting on the (empty) output topics, so
             // the drain clock starts when the job runs and covers Flink
             // processing the backlog plus consumers reading its output.
-            // Completion counts assume one output row per input row: a
-            // filtering query never reaches the expected count and drains
-            // until drainTimeoutMinutes.
-            log.info("Starting the Flink job to drain the backlog (the drain assumes a non-filtering query)");
+            // The expected count assumes one output row per input row: a
+            // filtering query never reaches it, so needs drainIdleSeconds
+            // (see DrainCompletion).
+            log.info("Starting the Flink job to drain the backlog");
             startFlink(point);
             flinkRunningAt = System.currentTimeMillis();
         }
@@ -340,11 +340,14 @@ public class DrainBacklogEngine extends BaseEngine {
             drainStart = flinkRunningAt;
         } else {
             long consumersReady = System.currentTimeMillis();
-            drainStart = awaitFirstReceive(dbc.drainTimeoutMinutes);
+            drainStart = awaitFirstReceive(dbc.drainTimeoutMinutes, dbc.drainIdleSeconds);
             log.info("    First message received {}ms after consumers ready", drainStart - consumersReady);
         }
         // Restart the sample clock so the first drain sample excludes the join wait.
         long oldTime = resetSampleClock();
+        DrainCompletion completion = new DrainCompletion(drainStart,
+                worker.getCountersStats().messagesReceived(), DRAINED_THRESHOLD_MSGS,
+                dbc.drainIdleSeconds, dbc.drainTimeoutMinutes);
 
         String lagDescription = isShareGroup
                 ? "broker-reported share group lag"
@@ -352,16 +355,19 @@ public class DrainBacklogEngine extends BaseEngine {
         log.info("    'expect recv' = total sent x {} consumer group(s){}", point.consumerGroupsPerTopic(),
                 priorRecords > 0 ? " (total sent includes the " + priorRecords + " reused backlog records)" : "");
         log.info("    'lag' = {}, refreshed every {}s via admin API", lagDescription, lagRefreshIntervalMs / 1000);
+        if (dbc.drainIdleSeconds > 0) {
+            log.info("    The drain also ends after {}s without a message, at the last message received;"
+                    + " with a filter, 'backlog' counts filtered records too and stays above 0", dbc.drainIdleSeconds);
+        }
         log.info(String.format("    %12s %12s %14s %14s %14s %12s %10s %14s",
                 "pub msg/s", "cons msg/s", "total sent", "expect recv", "total recv", "backlog", "backlog MB", "lag"));
 
-        long drainEnd = 0;
+        DrainCompletion.End end = null;
         while (!stopRequested.get()) {
             // Poll the cumulative counters within the sample period so drain
             // completion is detected promptly without resetting period stats.
             // On completion, end the period early so the final partial sample
             // is still recorded below.
-            boolean drained = false;
             long periodEndNanos = System.nanoTime() + dbc.sampleRateMillis * 1_000_000L;
             long remainingMs;
             while ((remainingMs = (periodEndNanos - System.nanoTime()) / 1_000_000) > 0) {
@@ -369,10 +375,9 @@ public class DrainBacklogEngine extends BaseEngine {
                 CountersStats counters = worker.getCountersStats();
                 long backlog = (priorRecords + counters.messagesSent()) * point.consumerGroupsPerTopic()
                         - counters.messagesReceived();
-                if (backlog <= DRAINED_THRESHOLD_MSGS) {
-                    drained = true;
-                    break;
-                }
+                end = completion.observe(System.currentTimeMillis(), backlog, counters.messagesReceived())
+                        .orElse(null);
+                if (end != null) break;
             }
             // Stamp completion before the sample work (lag refresh is an admin call).
             long periodEndMs = System.currentTimeMillis();
@@ -418,27 +423,21 @@ public class DrainBacklogEngine extends BaseEngine {
             drainData.backlogBytesOverTime.add(currentBacklogBytes);
 
             // Honour the sub-loop's detection even if producer load has since
-            // pushed the backlog back above the threshold.
-            if (drained || currentBacklog <= DRAINED_THRESHOLD_MSGS) {
-                drainEnd = periodEndMs;
-                break;
+            // pushed the backlog back above the threshold; otherwise check
+            // the sample's counters too, as of the period's end.
+            if (end == null) {
+                end = completion.observe(periodEndMs, currentBacklog, totalRecv).orElse(null);
             }
-
-            if (dbc.drainTimeoutMinutes > 0) {
-                long elapsedMs = System.currentTimeMillis() - drainStart;
-                if (elapsedMs >= dbc.drainTimeoutMinutes * 60_000L) {
-                    log.warn("    Drain timeout reached ({}m), aborting with {} messages remaining",
-                            dbc.drainTimeoutMinutes, currentBacklog);
-                    break;
-                }
+            if (end != null) {
+                logDrainEnd(end, dbc, drainStart, currentBacklog);
+                break;
             }
         }
 
         throwOnStopRequested(stopRequested);
 
-        if (drainEnd == 0) drainEnd = System.currentTimeMillis();
+        long drainEnd = end.atMs();
         long drainDuration = drainEnd - drainStart;
-        log.info("    Backlog drained in {}s", drainDuration / 1000);
 
         // Build outcome
         DrainBacklogResult.TestOutcome outcome = new DrainBacklogResult.TestOutcome();
@@ -453,13 +452,43 @@ public class DrainBacklogEngine extends BaseEngine {
         drainData.drainEndTime = java.time.Instant.ofEpochMilli(drainEnd).toString();
         drainData.drainDurationMs = drainDuration;
         drainData.drainTimeoutMinutes = dbc.drainTimeoutMinutes;
+        drainData.drainIdleSeconds = dbc.drainIdleSeconds;
+        drainData.endedBy = end.endedBy();
         drainData.backlogProducerRate = dbc.backlogProducerRate;
         drainData.sampleRateMillis = dbc.sampleRateMillis;
         outcome.drain = drainData;
         outcome.performance = perf;
         outcome.flink = flinkResult(point);
 
+        // A restart stalls the job's output, which an idle end can mistake for the end.
+        if (end.endedBy() == DrainCompletion.EndedBy.IDLE && outcome.flink != null
+                && outcome.flink.restarts != null && outcome.flink.restarts > 0) {
+            log.warn("    The Flink job restarted {} time(s) during a drain that ended after {}s without a"
+                            + " message: a restart may have ended it early",
+                    outcome.flink.restarts, dbc.drainIdleSeconds);
+        }
+
         return outcome;
+    }
+
+    /** Logs how a drain ended. */
+    private static void logDrainEnd(DrainCompletion.End end, DrainBacklogConfig dbc, long drainStart,
+                                    long remaining) {
+        long seconds = (end.atMs() - drainStart) / 1000;
+        switch (end.endedBy()) {
+            case RECORDS -> log.info("    Backlog drained in {}s", seconds);
+            case IDLE -> {
+                if (end.atMs() == drainStart) {
+                    log.warn("    No message reached the consumers during the drain ({}s without one):"
+                            + " recording a drain of 0s", dbc.drainIdleSeconds);
+                } else {
+                    log.info("    Backlog drained in {}s, at the last message received ({}s without one"
+                            + " since; {} expected records not received)", seconds, dbc.drainIdleSeconds, remaining);
+                }
+            }
+            case TIMEOUT -> log.warn("    Drain timeout reached ({}m), aborting with {} messages remaining",
+                    dbc.drainTimeoutMinutes, remaining);
+        }
     }
 
     /**
@@ -753,13 +782,15 @@ public class DrainBacklogEngine extends BaseEngine {
     }
 
     /** Polls the cumulative counters until consumers receive their first
-     *  message and returns that time. Gives up after the drain timeout (if
-     *  set), returning the time of giving up so the drain loop can time out. */
-    private long awaitFirstReceive(int drainTimeoutMinutes) throws IOException {
+     *  message and returns that time. Gives up after the drain timeout or
+     *  idle period (if set), returning the time of giving up so the drain
+     *  loop can end the same way. */
+    private long awaitFirstReceive(int drainTimeoutMinutes, int drainIdleSeconds) throws IOException {
         long baselineRecv = worker.getCountersStats().messagesReceived();
-        long deadline = drainTimeoutMinutes > 0
-                ? System.currentTimeMillis() + drainTimeoutMinutes * 60_000L
-                : Long.MAX_VALUE;
+        long now = System.currentTimeMillis();
+        long deadline = Math.min(
+                drainTimeoutMinutes > 0 ? now + drainTimeoutMinutes * 60_000L : Long.MAX_VALUE,
+                drainIdleSeconds > 0 ? now + drainIdleSeconds * 1000L : Long.MAX_VALUE);
         while (System.currentTimeMillis() < deadline) {
             Sleeper.sleepOrStop(stopRequested, FIRST_RECEIVE_CHECK_INTERVAL_MS, true);
             if (worker.getCountersStats().messagesReceived() > baselineRecv) {

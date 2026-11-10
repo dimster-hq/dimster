@@ -284,7 +284,7 @@ The consumed rate is the output rate. With a filter it is below the publish rate
 
 In drain-backlog mode the backlog builds on the input topics while no Flink job is running. When the backlog is built, the consumers start on the (still empty) output topics, then the Flink job starts. The drain clock starts when the job is running. The drain time is how long Flink takes to process the backlog plus how long the consumers take to read Flink's output.
 
-Completion counts one output record per input record, so **drain-backlog needs a non-filtering query** (projections and transformations). With a filter, the expected count is never reached and the drain runs until `drainTimeoutMinutes`. This isn't validated.
+Completion counts one output record per input record. A filtering query never reaches that count, so for filtered drains set `drainBacklogConfig.drainIdleSeconds`: the drain then ends once no output record has reached the consumers for that long, at the last one received. See [Filtered drains](../modes/drain-backlog.md#filtered-drains), including what a filter that drops the end of the input leaves out of the drain time. Without it, a filtered drain runs until `drainTimeoutMinutes`.
 
 ## Limitations
 
