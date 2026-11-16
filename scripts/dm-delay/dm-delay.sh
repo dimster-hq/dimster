@@ -52,10 +52,15 @@ Commands:
       Clear its caps, unmount and detach it. The data is kept.
   set NAME [--profile P] [--read-ms N] [--write-ms N] [--riops N] [--wiops N]
            [--rbps SIZE] [--wbps SIZE] [--reads-only] [--cgroup PATH]...
+           [--read-ahead-kb N|default]
       Change latency and caps, live (the volume can be mounted and in use).
       Flags override the profile; a cap of 0 or max means none. --reads-only
       leaves writes undelayed and uncapped. --cgroup (repeatable, relative to
       /sys/fs/cgroup or absolute) replaces the auto-detected cgroups.
+      --read-ahead-kb sets the kernel's readahead for the volume's filesystem
+      (default restores the kernel's value). It is not part of any profile,
+      and --profile leaves it as it is. 0 also splits every buffered read
+      into 4 KiB I/Os, so use 4 for "almost none".
   status [NAME]
       Show volumes, their delay tables, caps and the cgroups they apply to.
   check NAME
@@ -166,11 +171,14 @@ state_file() { echo "$STATE_DIR/$1.env"; }
 dm_name() { echo "dimster-$1"; }
 
 # Loads a volume's state into NAME, KIND, BACKING, MOUNT, FS, LOOP and the
-# settings (READ_MS ... WBPS, CGROUPS).
+# settings (READ_MS ... WBPS, CGROUPS, READ_AHEAD_KB). READ_AHEAD_KB is empty
+# for the kernel's readahead; KERNEL_READ_AHEAD_KB is the device's value
+# before the first override, which "default" puts back.
 load_state() {
   local f
   f="$(state_file "$1")"
   [ -f "$f" ] || die "no volume '$1' (no $f)"
+  READ_AHEAD_KB="" KERNEL_READ_AHEAD_KB=""
   # shellcheck disable=SC1090
   . "$f"
 }
@@ -192,6 +200,8 @@ WIOPS='$WIOPS'
 RBPS='$RBPS'
 WBPS='$WBPS'
 CGROUPS='$CGROUPS'
+READ_AHEAD_KB='${READ_AHEAD_KB:-}'
+KERNEL_READ_AHEAD_KB='${KERNEL_READ_AHEAD_KB:-}'
 EOF
   mv "$(state_file "$NAME").tmp" "$(state_file "$NAME")"
 }
@@ -203,6 +213,21 @@ dm_devno() {
   local dev
   dev="$(readlink -f "/dev/mapper/$(dm_name "$1")")"
   cat "/sys/class/block/$(basename "$dev")/dev"
+}
+
+# The sysfs readahead setting of the volume's dm device, which the
+# filesystem on it reads ahead with. The loop device beneath uses direct I/O,
+# so it adds no readahead of its own.
+ra_file() {
+  local dev
+  dev="$(readlink -f "/dev/mapper/$(dm_name "$NAME")")"
+  echo "/sys/class/block/$(basename "$dev")/queue/read_ahead_kb"
+}
+
+# Sets the volume's readahead, if it has one. Run after every table load: a
+# new device starts with the kernel's value, and a reload may reset it.
+apply_read_ahead() {
+  [ -z "${READ_AHEAD_KB:-}" ] || echo "$READ_AHEAD_KB" >"$(ra_file)"
 }
 
 # The device the delay table sits on: the loop device, or the partition.
@@ -317,7 +342,8 @@ fmt_cap() {
 }
 
 describe() {
-  echo "$NAME: profile=$PROFILE read=${READ_MS}ms write=${WRITE_MS}ms riops=$(fmt_cap iops "$RIOPS") wiops=$(fmt_cap iops "$WIOPS") rbps=$(fmt_cap bps "$RBPS") wbps=$(fmt_cap bps "$WBPS")"
+  local ra="${READ_AHEAD_KB:+${READ_AHEAD_KB}KB}"
+  echo "$NAME: profile=$PROFILE read=${READ_MS}ms write=${WRITE_MS}ms riops=$(fmt_cap iops "$RIOPS") wiops=$(fmt_cap iops "$WIOPS") rbps=$(fmt_cap bps "$RBPS") wbps=$(fmt_cap bps "$WBPS") read_ahead=${ra:-default}"
 }
 
 # ---- commands ----
@@ -372,6 +398,7 @@ cmd_up() {
   load_state "${1:?up needs a NAME}"
   attach
   apply_delay
+  apply_read_ahead
   mount_volume
   apply_caps
   save_state
@@ -407,11 +434,14 @@ detach() {
 }
 
 cmd_set() {
-  local profile="" reads_only=0 cgroups=() overrides=()
+  local profile="" reads_only=0 cgroups=() overrides=() read_ahead=""
   load_state "${1:?set needs a NAME}"; shift
   while [ $# -gt 0 ]; do
     case "$1" in
       --profile) profile="$2"; shift 2 ;;
+      --read-ahead-kb)
+        [[ "$2" =~ ^([0-9]+|default)$ ]] || die "bad --read-ahead-kb '$2' (KB, or default)"
+        read_ahead="$2"; shift 2 ;;
       --read-ms | --write-ms | --riops | --wiops | --rbps | --wbps) overrides+=("$1" "$2"); shift 2 ;;
       --reads-only) reads_only=1; shift ;;
       --cgroup) cgroups+=("$2"); shift 2 ;;
@@ -446,6 +476,15 @@ cmd_set() {
     PROFILE="${PROFILE}+reads-only"
   fi
   apply_delay
+  if [ "$read_ahead" = default ]; then
+    [ -z "$KERNEL_READ_AHEAD_KB" ] || echo "$KERNEL_READ_AHEAD_KB" >"$(ra_file)"
+    READ_AHEAD_KB="" KERNEL_READ_AHEAD_KB=""
+  elif [ -n "$read_ahead" ]; then
+    # Keep the kernel's value from before the first override, for default.
+    [ -n "$KERNEL_READ_AHEAD_KB" ] || [ -n "$READ_AHEAD_KB" ] || KERNEL_READ_AHEAD_KB="$(cat "$(ra_file)")"
+    READ_AHEAD_KB="$read_ahead"
+  fi
+  apply_read_ahead
   apply_caps
   save_state
   describe
@@ -455,6 +494,7 @@ cmd_status() {
   local f cg any=0
   for f in "$STATE_DIR"/*.env; do
     [ -f "$f" ] || continue
+    READ_AHEAD_KB="" KERNEL_READ_AHEAD_KB=""
     # shellcheck disable=SC1090
     . "$f"
     [ -z "${1:-}" ] || [ "$NAME" = "$1" ] || continue
@@ -464,6 +504,7 @@ cmd_status() {
     if dm_exists "$NAME"; then
       echo "  device:  /dev/mapper/$(dm_name "$NAME") ($(dm_devno "$NAME")) table: $(dmsetup table "$(dm_name "$NAME")")"
       echo "  mounted: $(findmnt -n -o SOURCE,FSTYPE "$MOUNT" 2>/dev/null || echo no)"
+      echo "  read_ahead_kb: $(cat "$(ra_file)") ($([ -n "${READ_AHEAD_KB:-}" ] && echo set || echo kernel default))"
       echo "  discard: $(lsblk -n -D -o DISC-GRAN "/dev/mapper/$(dm_name "$NAME")" | tr -d ' ' | sed 's/^0B$/not supported/')"
       while read -r cg; do
         [ -n "$cg" ] || continue
