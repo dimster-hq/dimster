@@ -10,6 +10,7 @@ import dev.dimster.ScenarioExpander.TestPoint;
 import dev.dimster.TestResult;
 import dev.dimster.kafka.KafkaConfig;
 import dev.dimster.kafka.KafkaConsumerWrapper;
+import dev.dimster.metrics.BrokerLagSampler;
 import dev.dimster.utils.StopRequestedException;
 import dev.dimster.worker.Worker;
 import dev.dimster.worker.topology.TopologyPlanner;
@@ -25,8 +26,6 @@ import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
-
-import org.apache.kafka.common.TopicPartition;
 
 /**
  * Orchestrates drain-backlog tests: builds a backlog with no consumers running,
@@ -326,10 +325,6 @@ public class DrainBacklogEngine extends BaseEngine {
                 .collect(Collectors.toCollection(LinkedHashSet::new));
         boolean isShareGroup = point.consumerType() == dev.dimster.ConsumerType.SHARE_GROUP;
 
-        long lagRefreshIntervalMs = dbc.sampleRateMillis;
-        long lastLagRefresh = 0;
-        long brokerLag = -1; // -1 means not yet fetched
-
         // Start the drain clock at the first consumed message so group join
         // and initial fetch latency are excluded from the drain duration.
         // With Flink, it starts when the job runs (see above): records only
@@ -354,7 +349,9 @@ public class DrainBacklogEngine extends BaseEngine {
                 : "broker-reported consumer group lag (LogEndOffset - CommittedOffset)";
         log.info("    'expect recv' = total sent x {} consumer group(s){}", point.consumerGroupsPerTopic(),
                 priorRecords > 0 ? " (total sent includes the " + priorRecords + " reused backlog records)" : "");
-        log.info("    'lag' = {}, refreshed every {}s via admin API", lagDescription, lagRefreshIntervalMs / 1000);
+        log.info("    'lag' = {}, fetched each sample via admin API, waiting up to {}s; a slower fetch shows the"
+                        + " previous value with its age '(Ns)', '?' = last fetch failed", lagDescription,
+                BrokerLagSampler.DEFAULT_MAX_WAIT_MS / 1000);
         if (dbc.drainIdleSeconds > 0) {
             log.info("    The drain also ends after {}s without a message, at the last message received;"
                     + " with a filter, 'backlog' counts filtered records too and stays above 0", dbc.drainIdleSeconds);
@@ -362,75 +359,69 @@ public class DrainBacklogEngine extends BaseEngine {
         log.info(String.format("    %12s %12s %14s %14s %14s %12s %10s %14s",
                 "pub msg/s", "cons msg/s", "total sent", "expect recv", "total recv", "backlog", "backlog MB", "lag"));
 
+        // Lag is display-only and fetched off this thread with a bounded
+        // wait: a slow admin call must not hold up the polls that detect
+        // the drain's end.
         DrainCompletion.End end = null;
-        while (!stopRequested.get()) {
-            // Poll the cumulative counters within the sample period so drain
-            // completion is detected promptly without resetting period stats.
-            // On completion, end the period early so the final partial sample
-            // is still recorded below.
-            long periodEndNanos = System.nanoTime() + dbc.sampleRateMillis * 1_000_000L;
-            long remainingMs;
-            while ((remainingMs = (periodEndNanos - System.nanoTime()) / 1_000_000) > 0) {
-                Sleeper.sleepOrStop(stopRequested, Math.min(DRAIN_CHECK_INTERVAL_MS, remainingMs), true);
-                CountersStats counters = worker.getCountersStats();
-                long backlog = (priorRecords + counters.messagesSent()) * point.consumerGroupsPerTopic()
-                        - counters.messagesReceived();
-                end = completion.observe(System.currentTimeMillis(), backlog, counters.messagesReceived())
-                        .orElse(null);
-                if (end != null) break;
-            }
-            // Stamp completion before the sample work (lag refresh is an admin call).
-            long periodEndMs = System.currentTimeMillis();
-
-            // Stamp before the call: stats are reset near the start of a
-            // (possibly slow) remote call, not when it returns.
-            long now = System.nanoTime();
-            PeriodStats stats = worker.getPeriodStats();
-            double elapsed = (now - oldTime) / 1e9;
-            double publishRate = stats.messagesSent / elapsed;
-            double consumeRate = stats.messagesReceived / elapsed;
-            oldTime = now;
-
-            CountersStats counters = worker.getCountersStats();
-            long totalSent = priorRecords + counters.messagesSent();
-            long expectedRecv = totalSent * point.consumerGroupsPerTopic();
-            long totalRecv = counters.messagesReceived();
-            long currentBacklog = Math.max(0, expectedRecv - totalRecv);
-            long currentBacklogBytes = currentBacklog * point.messageSize();
-
-            // Refresh broker lag periodically
-            long nowMs = System.currentTimeMillis();
-            if (nowMs - lastLagRefresh >= lagRefreshIntervalMs) {
-                long totalLag = 0;
-                for (String group : groupNames) {
-                    Map<TopicPartition, Long> lagByPartition = isShareGroup
-                            ? cluster.getShareGroupLag(group)
-                            : cluster.getConsumerGroupLag(group);
-                    totalLag += lagByPartition.values().stream().mapToLong(Long::longValue).sum();
+        try (BrokerLagSampler lagSampler = new BrokerLagSampler(
+                () -> cluster.totalGroupLag(groupNames, isShareGroup), 0, BrokerLagSampler.DEFAULT_MAX_WAIT_MS)) {
+            while (!stopRequested.get()) {
+                // Poll the cumulative counters within the sample period so drain
+                // completion is detected promptly without resetting period stats.
+                // On completion, end the period early so the final partial sample
+                // is still recorded below.
+                long periodEndNanos = System.nanoTime() + dbc.sampleRateMillis * 1_000_000L;
+                long remainingMs;
+                while ((remainingMs = (periodEndNanos - System.nanoTime()) / 1_000_000) > 0) {
+                    Sleeper.sleepOrStop(stopRequested, Math.min(DRAIN_CHECK_INTERVAL_MS, remainingMs), true);
+                    CountersStats counters = worker.getCountersStats();
+                    long backlog = (priorRecords + counters.messagesSent()) * point.consumerGroupsPerTopic()
+                            - counters.messagesReceived();
+                    end = completion.observe(System.currentTimeMillis(), backlog, counters.messagesReceived())
+                            .orElse(null);
+                    if (end != null) break;
                 }
-                brokerLag = totalLag;
-                lastLagRefresh = nowMs;
-            }
+                // Stamp completion before the sample work (remote stats calls).
+                long periodEndMs = System.currentTimeMillis();
+                // Fetch the lag alongside the stats calls; awaited before the print.
+                lagSampler.refresh();
 
-            String lagStr = brokerLag >= 0 ? String.format("%,14d", brokerLag) : String.format("%14s", "---");
-            log.info(String.format("    %,12d %,12d %,14d %,14d %,14d %,12d %,10d %s",
-                    (long) publishRate, (long) consumeRate,
-                    totalSent, expectedRecv, totalRecv,
-                    currentBacklog, currentBacklogBytes / 1_000_000, lagStr));
+                // Stamp before the call: stats are reset near the start of a
+                // (possibly slow) remote call, not when it returns.
+                long now = System.nanoTime();
+                PeriodStats stats = worker.getPeriodStats();
+                double elapsed = (now - oldTime) / 1e9;
+                double publishRate = stats.messagesSent / elapsed;
+                double consumeRate = stats.messagesReceived / elapsed;
+                oldTime = now;
 
-            recordPeriodResults(perf, stats, publishRate, consumeRate);
-            drainData.backlogMessagesOverTime.add(currentBacklog);
-            drainData.backlogBytesOverTime.add(currentBacklogBytes);
+                CountersStats counters = worker.getCountersStats();
+                long totalSent = priorRecords + counters.messagesSent();
+                long expectedRecv = totalSent * point.consumerGroupsPerTopic();
+                long totalRecv = counters.messagesReceived();
+                long currentBacklog = Math.max(0, expectedRecv - totalRecv);
+                long currentBacklogBytes = currentBacklog * point.messageSize();
 
-            // Honour the sub-loop's detection even if producer load has since
-            // pushed the backlog back above the threshold; otherwise check
-            // the sample's counters too, as of the period's end.
-            if (end == null) {
-                end = completion.observe(periodEndMs, currentBacklog, totalRecv).orElse(null);
-            }
-            if (end != null) {
-                logDrainEnd(end, dbc, drainStart, currentBacklog);
-                break;
+                lagSampler.awaitFetch();
+                log.info(String.format("    %,12d %,12d %,14d %,14d %,14d %,12d %,10d %s",
+                        (long) publishRate, (long) consumeRate,
+                        totalSent, expectedRecv, totalRecv,
+                        currentBacklog, currentBacklogBytes / 1_000_000, lagSampler.format()));
+
+                recordPeriodResults(perf, stats, publishRate, consumeRate);
+                drainData.backlogMessagesOverTime.add(currentBacklog);
+                drainData.backlogBytesOverTime.add(currentBacklogBytes);
+
+                // Honour the sub-loop's detection even if producer load has since
+                // pushed the backlog back above the threshold; otherwise check
+                // the sample's counters too, as of the period's end.
+                if (end == null) {
+                    end = completion.observe(periodEndMs, currentBacklog, totalRecv).orElse(null);
+                }
+                if (end != null) {
+                    logDrainEnd(end, dbc, drainStart, currentBacklog);
+                    break;
+                }
             }
         }
 

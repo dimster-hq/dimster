@@ -22,7 +22,8 @@ import java.util.Optional;
  *       observed, with the backlog not drained.</li>
  * </ul>
  * Receives are seen at the engine's polling resolution, so the idle end is
- * that precise.
+ * that precise. The engine fetches broker lag off its polling thread, so a
+ * slow admin call doesn't coarsen it.
  */
 public final class DrainCompletion {
 

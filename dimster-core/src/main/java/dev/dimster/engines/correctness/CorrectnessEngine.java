@@ -10,6 +10,7 @@ import dev.dimster.ScenarioExpander.TestPoint;
 import dev.dimster.TestResult;
 import dev.dimster.kafka.KafkaConfig;
 import dev.dimster.kafka.KafkaConsumerWrapper;
+import dev.dimster.metrics.BrokerLagSampler;
 import dev.dimster.coordinator.ModificationTarget;
 import dev.dimster.coordinator.ModifyRequest;
 import dev.dimster.coordinator.ModifyResult;
@@ -23,7 +24,6 @@ import dev.dimster.worker.commands.ProducerWorkAssignment;
 import dev.dimster.utils.Sleeper;
 import dev.dimster.hooks.HookPoint;
 
-import org.apache.kafka.common.TopicPartition;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -476,97 +476,91 @@ public class CorrectnessEngine extends BaseEngine implements ModificationTarget 
 
         // Broker lag tracking — only used in tabular mode (messageSize > 0).
         // Lag is queried via the admin API which is relatively expensive,
-        // so it's refreshed every ~30s rather than every sample interval.
-        Set<String> groupNames = null;
-        boolean isShareGroup = false;
+        // so it's refreshed every ~30s rather than every sample interval,
+        // with a bounded wait so a slow broker barely delays the samples.
         long lagRefreshIntervalMs = 30_000;
-        long lastLagRefresh = 0;
-        long brokerLag = -1; // -1 means not yet fetched
+        BrokerLagSampler lagSampler = null;
 
         // Print tabular header and lag description for DRAIN mode
         if (messageSize > 0) {
-            groupNames = plannedTopology.consumers().stream()
+            Set<String> groupNames = plannedTopology.consumers().stream()
                     .map(vc -> vc.consumerGroup())
                     .collect(Collectors.toCollection(LinkedHashSet::new));
-            isShareGroup = plannedTopology.consumerType() == ConsumerType.SHARE_GROUP;
+            boolean isShareGroup = plannedTopology.consumerType() == ConsumerType.SHARE_GROUP;
+            lagSampler = new BrokerLagSampler(() -> cluster.totalGroupLag(groupNames, isShareGroup),
+                    lagRefreshIntervalMs, BrokerLagSampler.DEFAULT_MAX_WAIT_MS);
 
             String lagDescription = isShareGroup
                     ? "broker-reported share group lag (LogEndOffset - StartOffset)"
                     : "broker-reported consumer group lag (LogEndOffset - CommittedOffset)";
-            log.info("    'lag' = {}, refreshed every {}s via admin API", lagDescription, lagRefreshIntervalMs / 1000);
+            log.info("    'lag' = {}, refreshed every {}s via admin API, waiting up to {}s; a slower fetch shows"
+                            + " the previous value with its age '(Ns)', '?' = last fetch failed",
+                    lagDescription, lagRefreshIntervalMs / 1000, BrokerLagSampler.DEFAULT_MAX_WAIT_MS / 1000);
             log.info(String.format("    %12s %14s %14s %12s %10s %14s",
                     "cons msg/s", "total sent", "total recv", "backlog", "backlog MB", "lag"));
         }
 
-        long oldTime = System.nanoTime();
-        int stuckBacklogCtr = 0;
-        long lastReceived = 0;
-        long lastBacklog = 0;
-        while (Instant.now().isBefore(deadline) && !stopRequested.get()) {
-            Sleeper.sleepOrStop(stopRequested, config.sampleRateMillis, true);
-            worker.getPeriodStats(); // ensures metrics endpoint of each worker is updated for scraping
-            CountersStats counters = worker.getCountersStats();
-            CorrectnessResult.TestOutcome currentOutcome = correctnessSeries.record(
-                    worker.getCorrectnessResult());
-            long received = counters.messagesReceived();
-            long backlog = counters.messagesSent() - counters.messagesReceived();
-            long now = System.nanoTime();
-            double elapsed = (now - oldTime) / 1e9;
-            double rate = lastReceived == 0d ? 0 : (received - lastReceived) / elapsed;
+        try {
+            long oldTime = System.nanoTime();
+            int stuckBacklogCtr = 0;
+            long lastReceived = 0;
+            long lastBacklog = 0;
+            while (Instant.now().isBefore(deadline) && !stopRequested.get()) {
+                Sleeper.sleepOrStop(stopRequested, config.sampleRateMillis, true);
+                // Fetch the lag (when due) alongside the stats calls; awaited before the print.
+                if (lagSampler != null) lagSampler.refresh();
+                worker.getPeriodStats(); // ensures metrics endpoint of each worker is updated for scraping
+                CountersStats counters = worker.getCountersStats();
+                CorrectnessResult.TestOutcome currentOutcome = correctnessSeries.record(
+                        worker.getCorrectnessResult());
+                long received = counters.messagesReceived();
+                long backlog = counters.messagesSent() - counters.messagesReceived();
+                long now = System.nanoTime();
+                double elapsed = (now - oldTime) / 1e9;
+                double rate = lastReceived == 0d ? 0 : (received - lastReceived) / elapsed;
 
-            if (messageSize > 0) {
-                // Refresh broker lag periodically
-                long nowMs = System.currentTimeMillis();
-                if (nowMs - lastLagRefresh >= lagRefreshIntervalMs) {
-                    long totalLag = 0;
-                    for (String group : groupNames) {
-                        Map<TopicPartition, Long> lagByPartition = isShareGroup
-                                ? cluster.getShareGroupLag(group)
-                                : cluster.getConsumerGroupLag(group);
-                        totalLag += lagByPartition.values().stream().mapToLong(Long::longValue).sum();
+                if (messageSize > 0) {
+                    // Compact tabular format with lag column
+                    long backlogBytes = backlog * messageSize;
+                    lagSampler.awaitFetch();
+                    log.info(String.format("    %,12d %,14d %,14d %,12d %,10d %s",
+                            (long) rate, counters.messagesSent(), counters.messagesReceived(),
+                            backlog, backlogBytes / 1_000_000, lagSampler.format()));
+                } else {
+                    // Simple format for CONCURRENT grace period
+                    log.info("  Draining: backlog: {} (Sent: {}, Received: {}, Rate: {})",
+                            backlog, counters.messagesSent(), counters.messagesReceived(), (int) rate);
+                }
+
+                if (backlog == lastBacklog)
+                    stuckBacklogCtr++;
+                else
+                    stuckBacklogCtr = 0;
+
+                lastBacklog = backlog;
+                lastReceived = received;
+
+                if ((backlog <=0 || stuckBacklogCtr >= 3)
+                        && Duration.between(lastLossCheck, Instant.now()).toSeconds() >= 10) {
+                    // fallback to check the correctness tester which is not based on counters.
+                    lastLossCheck = Instant.now();
+                    if (currentOutcome != null && currentOutcome.correctness.lostMessages == 0) {
+                        long drainDurationMs = System.currentTimeMillis() - drainStart;
+                        log.info("    Backlog drained in {}s — no loss detected", drainDurationMs / 1000);
+                        return;
+                    } else if (currentOutcome != null) {
+                        log.info("  Fallen back to correctness checker for drain status - {} messages provisionally lost",
+                                currentOutcome.correctness.lostMessages);
                     }
-                    brokerLag = totalLag;
-                    lastLagRefresh = nowMs;
                 }
 
-                // Compact tabular format with lag column
-                long backlogBytes = backlog * messageSize;
-                String lagStr = brokerLag >= 0 ? String.format("%,14d", brokerLag) : String.format("%14s", "---");
-                log.info(String.format("    %,12d %,14d %,14d %,12d %,10d %s",
-                        (long) rate, counters.messagesSent(), counters.messagesReceived(),
-                        backlog, backlogBytes / 1_000_000, lagStr));
-            } else {
-                // Simple format for CONCURRENT grace period
-                log.info("  Draining: backlog: {} (Sent: {}, Received: {}, Rate: {})",
-                        backlog, counters.messagesSent(), counters.messagesReceived(), (int) rate);
+                oldTime = now;
             }
-
-            if (backlog == lastBacklog)
-                stuckBacklogCtr++;
-            else
-                stuckBacklogCtr = 0;
-
-            lastBacklog = backlog;
-            lastReceived = received;
-
-            if ((backlog <=0 || stuckBacklogCtr >= 3)
-                    && Duration.between(lastLossCheck, Instant.now()).toSeconds() >= 10) {
-                // fallback to check the correctness tester which is not based on counters.
-                lastLossCheck = Instant.now();
-                if (currentOutcome != null && currentOutcome.correctness.lostMessages == 0) {
-                    long drainDurationMs = System.currentTimeMillis() - drainStart;
-                    log.info("    Backlog drained in {}s — no loss detected", drainDurationMs / 1000);
-                    return;
-                } else if (currentOutcome != null) {
-                    log.info("  Fallen back to correctness checker for drain status - {} messages provisionally lost",
-                            currentOutcome.correctness.lostMessages);
-                }
-            }
-
-            oldTime = now;
+            throwOnStopRequested(stopRequested);
+            log.warn("  Drain timed out after {}s", timeoutSeconds);
+        } finally {
+            if (lagSampler != null) lagSampler.close();
         }
-        throwOnStopRequested(stopRequested);
-        log.warn("  Drain timed out after {}s", timeoutSeconds);
     }
 
     private void populateWorkloadConfig(TestResult.WorkloadConfig wc, TestPoint point) {

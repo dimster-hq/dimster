@@ -255,26 +255,44 @@ public class KafkaCluster implements AutoCloseable {
      */
     public Map<TopicPartition, Long> getConsumerGroupLag(String groupName) {
         try {
-            var committedOffsets = admin.committedOffsets(groupName);
-            if (committedOffsets == null || committedOffsets.isEmpty()) {
-                return Map.of();
-            }
-
-            Map<TopicPartition, Long> endOffsets = admin.endOffsets(committedOffsets.keySet());
-
-            // Compute lag = logEndOffset - committedOffset
-            var lag = new LinkedHashMap<TopicPartition, Long>();
-            for (var entry : committedOffsets.entrySet()) {
-                TopicPartition tp = entry.getKey();
-                long committed = entry.getValue() != null ? entry.getValue().offset() : 0;
-                long endOffset = endOffsets.containsKey(tp) ? endOffsets.get(tp) : 0;
-                lag.put(tp, Math.max(0, endOffset - committed));
-            }
-            return lag;
+            return consumerGroupLag(groupName);
         } catch (Exception e) {
             log.warn("Failed to query consumer group lag for {}: {}", groupName, e.getMessage());
             return Map.of();
         }
+    }
+
+    /** Per-partition lag of a consumer group (LogEndOffset - CommittedOffset); throws on error. */
+    private Map<TopicPartition, Long> consumerGroupLag(String groupName) {
+        var committedOffsets = admin.committedOffsets(groupName);
+        if (committedOffsets == null || committedOffsets.isEmpty()) {
+            return Map.of();
+        }
+
+        Map<TopicPartition, Long> endOffsets = admin.endOffsets(committedOffsets.keySet());
+
+        var lag = new LinkedHashMap<TopicPartition, Long>();
+        for (var entry : committedOffsets.entrySet()) {
+            TopicPartition tp = entry.getKey();
+            long committed = entry.getValue() != null ? entry.getValue().offset() : 0;
+            long endOffset = endOffsets.containsKey(tp) ? endOffsets.get(tp) : 0;
+            lag.put(tp, Math.max(0, endOffset - committed));
+        }
+        return lag;
+    }
+
+    /**
+     * Total lag summed across the given groups and all their partitions.
+     * Unlike {@link #getConsumerGroupLag} and {@link #getShareGroupLag}, it
+     * throws if any query fails, so callers can tell a failure from no lag.
+     */
+    public long totalGroupLag(Collection<String> groupNames, boolean shareGroups) {
+        long total = 0;
+        for (String group : groupNames) {
+            Map<TopicPartition, Long> lag = shareGroups ? admin.shareGroupLag(group) : consumerGroupLag(group);
+            total += lag.values().stream().mapToLong(Long::longValue).sum();
+        }
+        return total;
     }
 
     /**
