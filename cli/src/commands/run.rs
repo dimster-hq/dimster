@@ -974,13 +974,19 @@ pub fn stream_and_wait(kubectl: &Kubectl, coord_pod: &str, stop: Arc<AtomicBool>
     let ctx = std::env::var("DIMSTER_K8S_CONTEXT").ok();
 
     loop {
+        // Give each fresh `kubectl logs -f` attachment a full stall-grace window
+        // so a previous stall cannot immediately kill the new child before it
+        // connects and delivers its first line.
+        let attach_time = Instant::now();
+        monitor.reset_for_reattach(attach_time);
+
         let since_arg = format!("--since-time={}", format_system_time_utc(log_since));
         let mut log_child = kubectl.spawn(&["logs", "-f", coord_pod, &since_arg])?;
         let log_pid = log_child.id();
         let (log_rx, reader_handle) = spawn_log_reader(&mut log_child)?;
 
-        let mut last_status_poll = Instant::now() - STREAM_STATUS_POLL_INTERVAL;
-        let mut last_file_size_poll = Instant::now() - STREAM_FILE_SIZE_POLL_INTERVAL;
+        let mut last_status_poll = attach_time - STREAM_STATUS_POLL_INTERVAL;
+        let mut last_file_size_poll = attach_time;
         let mut terminal_deadline: Option<Instant> = None;
 
         loop {
@@ -1094,6 +1100,15 @@ impl LogTailMonitor {
     }
 
     fn record_live_line(&mut self, now: Instant) {
+        self.last_live_line_at = now;
+        self.unstreamed_growth_seen_at = None;
+    }
+
+    /// Resets stall state when attaching a fresh `kubectl logs -f` stream so
+    /// the new stream gets a full `stall_grace` window before it can be marked
+    /// stalled again. Preserves `last_observed_file_size` so continued file
+    /// growth after reattach is still detected on subsequent polls.
+    fn reset_for_reattach(&mut self, now: Instant) {
         self.last_live_line_at = now;
         self.unstreamed_growth_seen_at = None;
     }
@@ -1589,6 +1604,28 @@ mod tests {
         monitor.record_live_line(start + Duration::from_secs(20));
 
         assert!(!monitor.observe_file_size(120, start + Duration::from_secs(85)));
+    }
+
+    #[test]
+    fn log_tail_monitor_reattach_gives_fresh_grace_window_and_detects_subsequent_stall() {
+        let start = Instant::now();
+        let mut monitor = LogTailMonitor::new(start, Duration::from_secs(60));
+
+        // Initial stall triggers reattach at t=60s.
+        assert!(!monitor.observe_file_size(100, start + Duration::from_secs(5)));
+        assert!(!monitor.observe_file_size(120, start + Duration::from_secs(10)));
+        assert!(monitor.observe_file_size(120, start + Duration::from_secs(60)));
+
+        // After reattaching at t=61s, immediate polls must NOT re-trigger a stall
+        // before the new `kubectl logs -f` stream has a full grace window.
+        let reattach = start + Duration::from_secs(61);
+        monitor.reset_for_reattach(reattach);
+        assert!(!monitor.observe_file_size(120, reattach + Duration::from_millis(250)));
+        // Continued file growth is still detected via the preserved size baseline,
+        // but only triggers a stall once a full 60s grace elapses after reattach.
+        assert!(!monitor.observe_file_size(140, reattach + Duration::from_secs(5)));
+        assert!(!monitor.observe_file_size(160, reattach + Duration::from_secs(59)));
+        assert!(monitor.observe_file_size(160, reattach + Duration::from_secs(60)));
     }
 
     #[test]
