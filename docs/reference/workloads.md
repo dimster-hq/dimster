@@ -664,7 +664,8 @@ Measures how quickly consumers can drain a pre-built backlog. The engine first b
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `backlogSizeGB` | double | `1` | Size of the backlog to build before draining, in GB. Supports fractions (e.g. `0.05` = 50 MB). |
+| `backlogSizeGB` | double | `1` | Size of the backlog to build before draining, in GB. Supports fractions (e.g. `0.05` = 50 MB). Ignored when `backlogMessages > 0`. |
+| `backlogMessages` | long | `0` | Target backlog size in messages (summed across consumer groups). When `> 0`, takes precedence over `backlogSizeGB`. Sweepable in scenarios; a scenario that sets `backlogSizeGB` without `backlogMessages` overrides any workload-level `backlogMessages`. |
 | `buildRate` | integer | `-1` | Producer rate while building the backlog. `-1` means use the `baseWorkload.producerRate`. |
 | `backlogProducerRate` | integer | `0` | Producer rate during the drain phase. `0` means producers are paused (pure consumer drain). |
 | `sampleRateMillis` | integer | `10000` | Stats sampling interval in milliseconds. |

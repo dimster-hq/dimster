@@ -102,6 +102,13 @@ public final class BacklogReuse {
         }
         if (tree.get("drainBacklogConfig") instanceof ObjectNode drain) {
             drain.remove(DRAIN_SIDE_DRAIN_FIELDS);
+            // Keep only the active sizing target so existing backlogSizeGB hashes stay
+            // unchanged and backlogMessages workloads ignore an unused backlogSizeGB.
+            if (point.drainBacklogConfig().backlogMessages > 0) {
+                drain.remove("backlogSizeGB");
+            } else {
+                drain.remove("backlogMessages");
+            }
         }
         try {
             // Via plain maps, so map-valued settings (e.g. topicConfig) are key-sorted too.

@@ -490,6 +490,14 @@ def build_scenario_sections(scenarios, chart_counts, disk_reads=None):
     return "\n".join(sections)
 
 
+def backlog_target_display(drain_config):
+    """Human-readable target backlog size for chart metadata headers."""
+    backlog_messages = drain_config.get("backlogMessages", 0) or 0
+    if backlog_messages > 0:
+        return f"{backlog_messages:,} msgs"
+    return f'{drain_config.get("backlogSizeGB", "")} GB'
+
+
 def build_html(data, chart_configs, chart_counts, disk_reads=None):
     metadata = data.get("metadata", {})
     config = data.get("config", {})
@@ -502,7 +510,7 @@ def build_html(data, chart_configs, chart_counts, disk_reads=None):
     system = metadata.get("system", "")
     begin_time = metadata.get("beginTime", "")
     end_time = metadata.get("endTime", "")
-    backlog_size_gb = drain_config.get("backlogSizeGB", "")
+    backlog_target = backlog_target_display(drain_config)
     backlog_producer_rate = drain_config.get("backlogProducerRate", -1)
     producer_rate_display = "paused" if backlog_producer_rate == -1 else f"{backlog_producer_rate} msg/s"
     annotation_meta = metadata_annotation_html(metadata)
@@ -697,7 +705,7 @@ body {{
             <div class="meta-item"><span class="label">System:</span> <span class="value">{system}</span></div>
             <div class="meta-item"><span class="label">Environment:</span> <span class="value">{environment}</span></div>
             <div class="meta-item"><span class="label">Kafka Config:</span> <span class="value">{kafka_config_name}</span></div>
-            <div class="meta-item"><span class="label">Backlog Size:</span> <span class="value">{backlog_size_gb} GB</span></div>
+            <div class="meta-item"><span class="label">Backlog Size:</span> <span class="value">{backlog_target}</span></div>
             <div class="meta-item"><span class="label">Producer Rate (drain):</span> <span class="value">{producer_rate_display}</span></div>
             {annotation_meta}
             <div class="meta-item"><span class="label">Start:</span> <span class="value">{begin_time}</span></div>

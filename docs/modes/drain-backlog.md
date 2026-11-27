@@ -16,7 +16,7 @@ dimster drain-backlog <env> -k <kafka-config> -w <workload> [-s <system>]
 
 ### Phase 1 -- Build
 
-Producers write messages until the accumulated backlog reaches `backlogSizeGB`. The producer rate during this phase is controlled by `buildRate` (-1 means use the workload's `producerRate`). Consumers are not started during this phase.
+Producers write messages until the accumulated backlog reaches `backlogMessages` (when set) or `backlogSizeGB`. Both targets are counted across consumer groups (messages sent × consumer groups, and × `messageSize` for `backlogSizeGB`). The producer rate during this phase is controlled by `buildRate` (-1 means use the workload's `producerRate`). Consumers are not started during this phase.
 
 ### Phase 2 -- Drain
 
@@ -58,7 +58,8 @@ drainBacklogConfig:
 
 | Field | Default | Description                                                               |
 |-------|---------|---------------------------------------------------------------------------|
-| `backlogSizeGB` | 1       | Size of backlog to build (GB)                                             |
+| `backlogSizeGB` | 1       | Size of backlog to build (GB). Ignored when `backlogMessages > 0`.        |
+| `backlogMessages` | 0     | Target backlog size in messages (summed across consumer groups). When `> 0`, takes precedence over `backlogSizeGB`. Useful for exact row-count parity across systems or formats. |
 | `buildRate` | -1      | Producer rate while building backlog (-1 = use workload's `producerRate`) |
 | `backlogProducerRate` | 0       | Producer rate during drain (0 = pause producers)                          |
 | `sampleRateMillis` | 10000   | Stats sampling interval in milliseconds                                   |
@@ -168,7 +169,7 @@ Building a large backlog can take far longer than draining it, and many sweeps o
 - `drainTimeoutMinutes`, `drainIdleSeconds` and `sampleRateMillis`
 - scenario labels and repeats
 
-Any other difference means the backlog is rebuilt. That covers topics, partitions, message size, dataset, producers, `producerConfig`, topic config, replication factor, `backlogSizeGB`, `buildRate` and `consumerGroupsPerTopic`. Those settings shape what is on disk, so changing them is a different backlog.
+Any other difference means the backlog is rebuilt. That covers topics, partitions, message size, dataset, producers, `producerConfig`, topic config, replication factor, `backlogSizeGB`, `backlogMessages`, `buildRate` and `consumerGroupsPerTopic`. Those settings shape what is on disk, so changing them is a different backlog.
 
 ```yaml
 name: reuse across consumer counts
@@ -276,7 +277,7 @@ Everything described under [Reusing a backlog](#reusing-a-backlog) applies too:
 Before building a backlog, the coordinator looks for its kept topics:
 
 - **None exist**: it builds the backlog into them.
-- **They hold a complete backlog**: all topics exist with the right partition count, nothing was deleted from the start of a partition, and they hold at least the records a build of `backlogSizeGB` produces. It drains them without building. The result reports `reusedTopic: true` and `buildDurationMs: 0`.
+- **They hold a complete backlog**: all topics exist with the right partition count, nothing was deleted from the start of a partition, and they hold at least the records a build of `backlogMessages` or `backlogSizeGB` produces. It drains them without building. The result reports `reusedTopic: true` and `buildDurationMs: 0`.
 - **Otherwise**, most often a build that was interrupted (`dimster stop`, a failure): it logs why, deletes those topics and builds them again.
 
 **Dimster never deletes kept topics otherwise**, not at the end of a test point, a workload or a run, and test-topic cleanup doesn't match their prefix. They take disk space until you delete them. Every result lists a test point's kept topics in `backlogTopics`. To delete all of them:

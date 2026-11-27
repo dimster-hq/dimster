@@ -18,6 +18,9 @@ public class DrainBacklogDimensions {
     /** Size of backlog to build before draining (in GB). Supports fractions, e.g. 0.05 = 50MB. */
     public List<Double> backlogSizeGB;
 
+    /** Target backlog size in messages (summed across consumer groups). Overrides backlogSizeGB when > 0. */
+    public List<Long> backlogMessages;
+
     /** Producer rate during drain phase. -1 means producers are paused. */
     public List<Integer> backlogProducerRate;
 
@@ -46,6 +49,8 @@ public class DrainBacklogDimensions {
         String firstField = null;
         n = checkField(scenarioName, "backlogSizeGB", backlogSizeGB, n, firstField);
         if (n > 1 && firstField == null) firstField = "backlogSizeGB";
+        n = checkField(scenarioName, "backlogMessages", backlogMessages, n, firstField);
+        if (n > 1 && firstField == null) firstField = "backlogMessages";
         n = checkField(scenarioName, "backlogProducerRate", backlogProducerRate, n, firstField);
         if (n > 1 && firstField == null) firstField = "backlogProducerRate";
         n = checkField(scenarioName, "buildRate", buildRate, n, firstField);

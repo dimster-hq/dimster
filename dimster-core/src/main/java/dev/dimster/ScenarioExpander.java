@@ -103,8 +103,13 @@ public class ScenarioExpander {
                 }
             }
             if (drainBacklogConfig != null) {
-                sb.append("\n    DrainBacklog: backlogSizeGB=").append(drainBacklogConfig.backlogSizeGB)
-                  .append(", backlogProducerRate=").append(drainBacklogConfig.backlogProducerRate)
+                sb.append("\n    DrainBacklog: ");
+                if (drainBacklogConfig.backlogMessages > 0) {
+                    sb.append("backlogMessages=").append(drainBacklogConfig.backlogMessages);
+                } else {
+                    sb.append("backlogSizeGB=").append(drainBacklogConfig.backlogSizeGB);
+                }
+                sb.append(", backlogProducerRate=").append(drainBacklogConfig.backlogProducerRate)
                   .append(", buildRate=").append(drainBacklogConfig.buildRate)
                   .append(", sampleRateMillis=").append(drainBacklogConfig.sampleRateMillis)
                   .append(", drainTimeoutMinutes=").append(drainBacklogConfig.drainTimeoutMinutes)
@@ -332,6 +337,7 @@ public class ScenarioExpander {
             drainDims.validate(effectiveName);
         }
         List<Double> drainBacklogSize = null;
+        List<Long> drainBacklogMessages = null;
         List<Integer> drainProducerRate = null;
         List<Integer> drainBuildRate = null;
         List<Integer> drainSampleRate = null;
@@ -339,6 +345,13 @@ public class ScenarioExpander {
         List<Integer> drainIdle = null;
         if (drainDefaults != null) {
             drainBacklogSize = resolveDouble(drainDims != null ? drainDims.backlogSizeGB : null, drainDefaults.backlogSizeGB);
+            // If a scenario sets backlogSizeGB without backlogMessages, don't let an inherited
+            // workload-level backlogMessages silently override the scenario's backlogSizeGB.
+            boolean scenarioOverridesSizeGBOnly = drainDims != null
+                    && drainDims.backlogSizeGB != null && !drainDims.backlogSizeGB.isEmpty()
+                    && (drainDims.backlogMessages == null || drainDims.backlogMessages.isEmpty());
+            drainBacklogMessages = resolve(drainDims != null ? drainDims.backlogMessages : null,
+                    scenarioOverridesSizeGBOnly ? 0L : drainDefaults.backlogMessages);
             drainProducerRate = resolve(drainDims != null ? drainDims.backlogProducerRate : null, drainDefaults.backlogProducerRate);
             drainBuildRate = resolve(drainDims != null ? drainDims.buildRate : null, drainDefaults.buildRate);
             drainSampleRate = resolve(drainDims != null ? drainDims.sampleRateMillis : null, drainDefaults.sampleRateMillis);
@@ -418,8 +431,8 @@ public class ScenarioExpander {
                 msgSize, rate, rateSchedule, datasets, keyDist, keyDistSkew, consType, procMsMin, procMsMax,
                 procParallelism);
         if (drainDefaults != null) {
-            n = maxLength(n, drainBacklogSize, drainProducerRate, drainBuildRate, drainSampleRate, drainTimeout,
-                    drainIdle);
+            n = maxLength(n, drainBacklogSize, drainBacklogMessages, drainProducerRate, drainBuildRate,
+                    drainSampleRate, drainTimeout, drainIdle);
         }
         if (exploreDefaults != null) {
             n = maxLength(n, explPercentile, explThresholdMs, explSustainLeniency, explPublishDelay,
@@ -482,6 +495,7 @@ public class ScenarioExpander {
 
         if (drainDefaults != null) {
             validate(effectiveName, n, "drainBacklogConfig.backlogSizeGB", drainBacklogSize);
+            validate(effectiveName, n, "drainBacklogConfig.backlogMessages", drainBacklogMessages);
             validate(effectiveName, n, "drainBacklogConfig.backlogProducerRate", drainProducerRate);
             validate(effectiveName, n, "drainBacklogConfig.buildRate", drainBuildRate);
             validate(effectiveName, n, "drainBacklogConfig.sampleRateMillis", drainSampleRate);
@@ -557,6 +571,7 @@ public class ScenarioExpander {
             if (drainDefaults != null) {
                 pointDrainConfig = new DrainBacklogConfig();
                 pointDrainConfig.backlogSizeGB = getDouble(drainBacklogSize, i);
+                pointDrainConfig.backlogMessages = get(drainBacklogMessages, i);
                 pointDrainConfig.backlogProducerRate = get(drainProducerRate, i);
                 pointDrainConfig.buildRate = get(drainBuildRate, i);
                 pointDrainConfig.sampleRateMillis = get(drainSampleRate, i);

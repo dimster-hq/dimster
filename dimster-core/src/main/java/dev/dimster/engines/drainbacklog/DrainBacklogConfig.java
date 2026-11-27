@@ -7,6 +7,13 @@ public class DrainBacklogConfig {
     /** Size of backlog to build before draining (in GB). Supports fractions, e.g. 0.05 = 50MB. */
     public double backlogSizeGB = 1;
 
+    /**
+     * Target backlog size in messages (summed across consumer groups, as with
+     * {@link #backlogSizeGB}). When {@code > 0}, takes precedence over
+     * {@link #backlogSizeGB}. {@code 0} (default) sizes the backlog by {@link #backlogSizeGB}.
+     */
+    public long backlogMessages = 0;
+
     /** Producer rate during drain phase. 0 means producers are paused (pure consumer drain). */
     public int backlogProducerRate = 0;
 
@@ -64,6 +71,14 @@ public class DrainBacklogConfig {
 
     /** Validates a fully resolved test point's config. */
     public void validate(String scenarioName) {
+        if (backlogSizeGB < 0) {
+            throw new IllegalArgumentException("Scenario '%s': drainBacklogConfig.backlogSizeGB cannot be negative (got %s)"
+                    .formatted(scenarioName, backlogSizeGB));
+        }
+        if (backlogMessages < 0) {
+            throw new IllegalArgumentException("Scenario '%s': drainBacklogConfig.backlogMessages cannot be negative (got %d)"
+                    .formatted(scenarioName, backlogMessages));
+        }
         if (drainIdleSeconds < 0) {
             throw new IllegalArgumentException("Scenario '%s': drainBacklogConfig.drainIdleSeconds cannot be negative (got %d)"
                     .formatted(scenarioName, drainIdleSeconds));

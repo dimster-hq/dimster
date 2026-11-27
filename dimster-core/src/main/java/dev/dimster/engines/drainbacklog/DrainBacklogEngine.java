@@ -434,7 +434,7 @@ public class DrainBacklogEngine extends BaseEngine {
         DrainBacklogResult.TestOutcome outcome = new DrainBacklogResult.TestOutcome();
         outcome.label = point.label();
         populateWorkloadConfig(outcome.workloadConfig, point);
-        drainData.backlogSizeGB = dbc.backlogSizeGB;
+        drainData.backlogSizeGB = dbc.backlogMessages > 0 ? 0 : dbc.backlogSizeGB;
         drainData.backlogSizeBytes = backlogSizeBytes;
         drainData.backlogMessages = backlogMessages;
         drainData.buildRate = (int) buildRate;
@@ -483,7 +483,8 @@ public class DrainBacklogEngine extends BaseEngine {
     }
 
     /**
-     * Produces at the build rate until the backlog reaches backlogSizeGB,
+     * Produces at the build rate until the backlog reaches its target
+     * ({@code backlogMessages} when set, else {@code backlogSizeGB}),
      * recording build samples into {@code perf} and {@code drainData}.
      * Returns the backlog in messages (summed across consumer groups);
      * producers keep running until the caller pauses them.
@@ -503,13 +504,29 @@ public class DrainBacklogEngine extends BaseEngine {
                 buildRate, point.messageDistributor(),
                 point.partitionsPerTopic(), point.messageDistributorSkew()));
 
+        return awaitBacklogBuilt(point, dbc, perf, drainData);
+    }
+
+    /**
+     * Samples the worker until the built backlog reaches {@code backlogMessages}
+     * (when {@code > 0}) or {@code backlogSizeGB}. Extracted for unit testing.
+     */
+    long awaitBacklogBuilt(TestPoint point, DrainBacklogConfig dbc,
+                           TestResult.PerformanceResults perf, DrainBacklogResult.DrainData drainData)
+            throws IOException {
         long oldTime = resetSampleClock();
 
         throwOnStopRequested(stopRequested);
-        log.info("----- Building backlog (target: {} GB) -----", dbc.backlogSizeGB);
+        boolean targetByMessages = dbc.backlogMessages > 0;
+        long requestedBacklogMessages = dbc.backlogMessages;
+        long requestedBacklogSize = (long) (dbc.backlogSizeGB * 1_000_000_000.0);
+        if (targetByMessages) {
+            log.info("----- Building backlog (target: {} messages) -----", requestedBacklogMessages);
+        } else {
+            log.info("----- Building backlog (target: {} GB) -----", dbc.backlogSizeGB);
+        }
         long buildStart = System.currentTimeMillis();
 
-        long requestedBacklogSize = (long) (dbc.backlogSizeGB * 1_000_000_000.0);
         long backlogMessages = 0;
 
         while (!stopRequested.get()) {
@@ -529,16 +546,24 @@ public class DrainBacklogEngine extends BaseEngine {
                     point.consumerGroupsPerTopic() * counters.messagesSent() - counters.messagesReceived());
             long currentBacklogBytes = backlogMessages * point.messageSize();
 
-            long pct = requestedBacklogSize > 0 ? (currentBacklogBytes * 100) / requestedBacklogSize : 100;
-            log.info("    Building: pub={} msg/s, {} msgs, {}MB / {}MB ({}%)",
-                    (long) publishRate, backlogMessages, currentBacklogBytes / 1_000_000,
-                    requestedBacklogSize / 1_000_000, pct);
+            if (targetByMessages) {
+                long pct = (backlogMessages * 100) / requestedBacklogMessages;
+                log.info("    Building: pub={} msg/s, {} / {} msgs, {}MB ({}%)",
+                        (long) publishRate, backlogMessages, requestedBacklogMessages,
+                        currentBacklogBytes / 1_000_000, pct);
+            } else {
+                long pct = requestedBacklogSize > 0 ? (currentBacklogBytes * 100) / requestedBacklogSize : 100;
+                log.info("    Building: pub={} msg/s, {} msgs, {}MB / {}MB ({}%)",
+                        (long) publishRate, backlogMessages, currentBacklogBytes / 1_000_000,
+                        requestedBacklogSize / 1_000_000, pct);
+            }
 
             recordPeriodResults(perf, stats, publishRate, consumeRate);
             drainData.backlogMessagesOverTime.add(backlogMessages);
             drainData.backlogBytesOverTime.add(currentBacklogBytes);
 
-            if (currentBacklogBytes >= requestedBacklogSize) {
+            if (targetByMessages ? backlogMessages >= requestedBacklogMessages
+                    : currentBacklogBytes >= requestedBacklogSize) {
                 break;
             }
         }
