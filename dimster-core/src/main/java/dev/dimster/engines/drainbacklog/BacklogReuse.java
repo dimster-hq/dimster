@@ -15,7 +15,9 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -64,7 +66,8 @@ public final class BacklogReuse {
     static final Set<String> DRAIN_SIDE_DRAIN_FIELDS = Set.of(
             "sampleRateMillis", "drainTimeoutMinutes", "drainIdleSeconds", "backlogProducerRate",
             // Workload-level settings, not properties of the backlog.
-            "warmup", "reuseBacklog", "reuseTopic", "settleTimeoutMinutes");
+            "warmup", "reuseBacklog", "reuseTopic", "preBuildBacklogs",
+            "preBuildBacklogCooldownSeconds", "settleTimeoutMinutes");
 
     /**
      * commonConfig keys that only say how to reach the cluster. The CLI
@@ -132,6 +135,48 @@ public final class BacklogReuse {
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    /** One distinct backlog to ensure upfront, paired with the first test point that uses it. */
+    public record PreBuildEntry(String identity, int firstTestPoint) {}
+
+    /**
+     * Distinct backlogs needed by test points from {@code startIndex} onward,
+     * in first-appearance order. Used by {@code preBuildBacklogs} to build
+     * every distinct backlog once before any warm-up or test point runs.
+     */
+    public static List<PreBuildEntry> preBuildPlan(List<String> identities, int startIndex) {
+        List<PreBuildEntry> plan = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (int i = Math.max(0, startIndex); i < identities.size(); i++) {
+            String id = identities.get(i);
+            if (seen.add(id)) {
+                plan.add(new PreBuildEntry(id, i));
+            }
+        }
+        return plan;
+    }
+
+    /**
+     * Backlog identities to keep on the cluster after test point {@code completedIndex}
+     * finishes. Without {@code preBuild}, only the just-used backlog is kept and only
+     * when the immediately following point shares it. With {@code preBuild}, every
+     * identity needed by any later test point is kept until its last drain finishes.
+     */
+    public static Set<String> retainedIdentitiesAfter(List<String> identities, int completedIndex, boolean preBuild) {
+        int next = completedIndex + 1;
+        if (next >= identities.size()) {
+            return Set.of();
+        }
+        if (!preBuild) {
+            String current = identities.get(completedIndex);
+            return current.equals(identities.get(next)) ? Set.of(current) : Set.of();
+        }
+        Set<String> needed = new LinkedHashSet<>();
+        for (int j = next; j < identities.size(); j++) {
+            needed.add(identities.get(j));
+        }
+        return needed;
     }
 
     /**

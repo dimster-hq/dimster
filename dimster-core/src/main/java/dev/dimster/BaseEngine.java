@@ -204,7 +204,7 @@ public abstract class BaseEngine implements AutoCloseable {
                                         int currentIndex, int totalTests, Set<String> retainTopics) throws IOException {
         log.info("Test point teardown: Stops all producers, consumers, deletes the topics and groups");
         log.info("Test point teardown: Waiting for 30 seconds for metrics scraping before starting");
-        Sleeper.sleepOrStop(stopRequested, 30000, true);
+        sleep(30000);
 
         releaseTestPointResources(retainTopics);
         log.info("Test point teardown: Completed");
@@ -213,7 +213,7 @@ public abstract class BaseEngine implements AutoCloseable {
 
         if (cooldownMinutes > 0 && currentIndex < totalTests - 1 && !stopRequested.get()) {
             log.info("Cooldown: waiting {}m before next test point...", cooldownMinutes);
-            Sleeper.sleepOrStop(stopRequested, cooldownMinutes * 60_000L, true);
+            sleep(cooldownMinutes * 60_000L);
         } else {
             log.info("Cooldown: No cooldown configured, moving onto next test point");
         }
@@ -242,6 +242,14 @@ public abstract class BaseEngine implements AutoCloseable {
     }
 
     /**
+     * Sleeps for {@code millis}, throwing {@link StopRequestedException} if stopped.
+     * Protected so engine unit tests can exercise full lifecycles without wall-clock waits.
+     */
+    protected void sleep(long millis) {
+        Sleeper.sleepOrStop(stopRequested, millis, true);
+    }
+
+    /**
      * Throw a StopRequestedException if stop has been requested
      */
     protected void throwOnStopRequested(AtomicBoolean stopRequested) {
@@ -267,7 +275,7 @@ public abstract class BaseEngine implements AutoCloseable {
                 log.info("All {}s are running", label);
                 return;
             }
-            Sleeper.sleepOrStop(stopRequested, 1000, true);
+            sleep(1000);
         }
         log.warn("Timed out waiting for {}s to be running", label);
     }
@@ -519,7 +527,7 @@ public abstract class BaseEngine implements AutoCloseable {
         }
         // Allow metadata propagation before creating producers and consumers.
         if (count > 0) {
-            Sleeper.sleepOrStop(stopRequested, 5000, true);
+            sleep(5000);
         }
         return allTopics;
     }
@@ -551,7 +559,7 @@ public abstract class BaseEngine implements AutoCloseable {
                 }
             }
             // Give the metadata propagation a moment before consumers try to subscribe.
-            Sleeper.sleepOrStop(stopRequested, 5000, true);
+            sleep(5000);
         }
 
         worker.createConsumers(consumerSet);

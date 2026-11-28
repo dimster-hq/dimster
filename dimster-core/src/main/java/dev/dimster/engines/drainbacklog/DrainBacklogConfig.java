@@ -63,11 +63,41 @@ public class DrainBacklogConfig {
     public boolean reuseTopic = false;
 
     /**
+     * Build every distinct backlog the workload needs upfront, before any
+     * warm-up or test point runs, so backlog building stays outside every
+     * scenario's measurement window. Requires {@code reuseBacklog} or
+     * {@code reuseTopic}. Workload-level only: not sweepable in scenarios.
+     */
+    public boolean preBuildBacklogs = false;
+
+    /**
+     * Seconds to wait after pre-building backlogs before starting warm-up or
+     * test points, so broker and worker CPU from building settles first.
+     * Skipped when no backlog had to be built (e.g. all were already present
+     * under {@code reuseTopic}). {@code 0} disables it. Workload-level only:
+     * not sweepable in scenarios.
+     */
+    public int preBuildBacklogCooldownSeconds = 60;
+
+    /**
      * Before a drain that a beforeDrain hook may have disturbed, or of a
      * reused backlog, how long to wait for every partition to have a full ISR
      * and its preferred leader. Workload-level only.
      */
     public int settleTimeoutMinutes = 10;
+
+    /** Validates workload-level settings that do not vary across scenarios. */
+    public void validateWorkload() {
+        if (preBuildBacklogCooldownSeconds < 0) {
+            throw new IllegalArgumentException(
+                    "drainBacklogConfig.preBuildBacklogCooldownSeconds cannot be negative (got %d)"
+                            .formatted(preBuildBacklogCooldownSeconds));
+        }
+        if (preBuildBacklogs && !reuseBacklog && !reuseTopic) {
+            throw new IllegalArgumentException(
+                    "drainBacklogConfig.preBuildBacklogs requires reuseBacklog or reuseTopic to be enabled");
+        }
+    }
 
     /** Validates a fully resolved test point's config. */
     public void validate(String scenarioName) {

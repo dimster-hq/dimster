@@ -2,7 +2,6 @@ package dev.dimster.engines.drainbacklog;
 
 import dev.dimster.BaseEngine;
 import dev.dimster.BaseWorkload;
-import dev.dimster.utils.Sleeper;
 import dev.dimster.BenchmarkRunner;
 import dev.dimster.RepeatMerger;
 import dev.dimster.ScenarioExpander;
@@ -46,6 +45,12 @@ import java.util.stream.Collectors;
  * deletes, so any later test point, workload or run with those settings
  * drains it instead of building (rules in {@link TopicReuse}).
  *
+ * With {@code drainBacklogConfig.preBuildBacklogs} (requires {@code reuseBacklog}
+ * or {@code reuseTopic}), every distinct backlog the workload needs is ensured
+ * upfront before any warm-up or test point starts, followed by
+ * {@code preBuildBacklogCooldownSeconds} when at least one backlog was built,
+ * keeping all build work outside every scenario's measurement window.
+ *
  * With {@code drainBacklogConfig.warmup}, the run's first test point is run
  * once before it, unrecorded, as a test point 0 that is in no result.
  */
@@ -75,8 +80,12 @@ public class DrainBacklogEngine extends BaseEngine {
     private final BaseWorkload base;
     private final KafkaConfig fileKafkaConfig;
 
-    /** With reuseBacklog or reuseTopic: the backlog on the cluster that a test point may drain again, or null. */
-    private ReusableBacklog backlog;
+    /**
+     * With reuseBacklog or reuseTopic: backlogs currently retained on the cluster,
+     * keyed by build identity. Holds at most one entry unless {@code preBuildBacklogs}
+     * is on, in which case it holds every distinct backlog still needed by later points.
+     */
+    private final Map<String, ReusableBacklog> backlogs = new LinkedHashMap<>();
 
     public DrainBacklogEngine(DrainBacklogWorkload workload, Worker worker, TopologyPlanner topologyPlanner,
                               KafkaConfig fileKafkaConfig, AtomicBoolean stopRequested) {
@@ -109,15 +118,17 @@ public class DrainBacklogEngine extends BaseEngine {
         applyPrintMessages(allPoints);
 
         // With reuse, each point's build identity decides whether it can drain
-        // the previous point's backlog. A resumed run picks the backlog up from
-        // the partial result (and re-checks it is intact before using it).
+        // a previously built backlog. A resumed run picks retained backlogs up
+        // from the partial result (and re-checks they are intact before using them).
+        backlogs.clear();
         boolean reuseTopic = workload.drainBacklogConfig.reuseTopic;
         boolean reuse = workload.drainBacklogConfig.reuseBacklog || reuseTopic;
+        boolean preBuild = workload.drainBacklogConfig.preBuildBacklogs;
         List<String> identities = null;
         if (reuse) {
             BacklogReuse.validate(allPoints, reuseTopic);
             identities = allPoints.stream().map(BacklogReuse::identity).toList();
-            backlog = result.reusableBacklog;
+            loadCheckpointedBacklogs(result, identities, startTestPoint, preBuild);
         }
 
         // Once, before the first test point this run executes (also on resume,
@@ -125,6 +136,10 @@ public class DrainBacklogEngine extends BaseEngine {
         boolean warmUpPending = workload.drainBacklogConfig.warmup;
 
         try {
+            if (preBuild && startTestPoint < totalTests) {
+                preBuildBacklogs(allPoints, identities, startTestPoint);
+            }
+
             for (int i = startTestPoint; i < allPoints.size(); i++) {
                 if (stopRequested.get()) break;
 
@@ -172,18 +187,25 @@ public class DrainBacklogEngine extends BaseEngine {
                                 : outcome.drain.reusedTopic != null
                                         ? "found in kept topics"
                                         : "built in " + outcome.drain.buildDurationMs / 1000 + "s"
-                                                + (reuse ? " before the test point" : ""),
+                                                + (preBuild ? " upfront" : reuse ? " before the test point" : ""),
                         outcome.drain.drainDurationMs / 1000,
                         outcome.drain.backlogProducerRate <= 0 ? "paused" : outcome.drain.backlogProducerRate + " msg/s");
 
-                // Keep the backlog only if the next point can drain it again.
-                Set<String> retain = Set.of();
-                if (backlog != null && i + 1 < totalTests && identities.get(i + 1).equals(backlog.identity)) {
-                    retain = Set.copyOf(backlog.topics);
+                // Keep only backlogs still needed by later test points.
+                if (reuse) {
+                    Set<String> keepIds = BacklogReuse.retainedIdentitiesAfter(identities, i, preBuild);
+                    backlogs.keySet().retainAll(keepIds);
                 } else {
-                    backlog = null;
+                    backlogs.clear();
                 }
-                result.reusableBacklog = backlog;
+                Set<String> retain = allRetainedTopics();
+                if (preBuild) {
+                    result.reusableBacklog = null;
+                    result.preBuiltBacklogs = backlogs.isEmpty() ? null : new LinkedHashMap<>(backlogs);
+                } else {
+                    result.reusableBacklog = backlogs.values().stream().findFirst().orElse(null);
+                    result.preBuiltBacklogs = null;
+                }
 
                 if (checkpointCallback != null) {
                     checkpointCallback.onTestPointCompleted(i, result);
@@ -201,9 +223,105 @@ public class DrainBacklogEngine extends BaseEngine {
         }
 
         result.reusableBacklog = null;
+        result.preBuiltBacklogs = null;
         RepeatMerger.mergeDrainBacklogRepeats(result);
 
         return result;
+    }
+
+    /**
+     * Restores retained backlogs from a resumed run's checkpoint. Drops entries
+     * no longer needed from {@code startTestPoint} onward so obsolete topics are
+     * not retained during pre-build or subsequent test points.
+     */
+    private void loadCheckpointedBacklogs(DrainBacklogResult result, List<String> identities,
+                                          int startTestPoint, boolean preBuild) {
+        if (result.preBuiltBacklogs != null) {
+            backlogs.putAll(result.preBuiltBacklogs);
+        }
+        if (result.reusableBacklog != null && result.reusableBacklog.identity != null) {
+            backlogs.putIfAbsent(result.reusableBacklog.identity, result.reusableBacklog);
+        }
+        if (preBuild && !backlogs.isEmpty()) {
+            Set<String> needed = new HashSet<>(identities.subList(
+                    Math.min(startTestPoint, identities.size()), identities.size()));
+            backlogs.keySet().retainAll(needed);
+        }
+    }
+
+    /**
+     * Ensures every distinct backlog needed from {@code startTestPoint} onward is
+     * present on the cluster before any warm-up or test point begins. Runs the
+     * configured post-prebuild cooldown only when at least one backlog had to be
+     * built, so broker/worker activity from building settles outside every
+     * scenario's measurement window.
+     */
+    private void preBuildBacklogs(List<TestPoint> allPoints, List<String> identities, int startTestPoint)
+            throws Exception {
+        List<BacklogReuse.PreBuildEntry> plan = BacklogReuse.preBuildPlan(identities, startTestPoint);
+        if (plan.isEmpty()) return;
+
+        log.info("===== Pre-building {} distinct backlog(s) before test points =====", plan.size());
+        int builtCount = 0;
+        int reusedCount = 0;
+
+        for (int k = 0; k < plan.size(); k++) {
+            throwOnStopRequested(stopRequested);
+            BacklogReuse.PreBuildEntry entry = plan.get(k);
+            TestPoint point = allPoints.get(entry.firstTestPoint());
+            String identity = entry.identity();
+
+            connect(point);
+            if (reusableBacklogFor(identity) != null) {
+                log.info("----- Pre-build {}/{} (first used by test point {}): existing backlog intact, skipping build -----",
+                        k + 1, plan.size(), entry.firstTestPoint() + 1);
+                reusedCount++;
+                continue;
+            }
+            backlogs.remove(identity);
+
+            List<String> keptTopics = workload.drainBacklogConfig.reuseTopic
+                    ? TopicReuse.topicNames(point, cluster.persistentTopicPrefix(), identity) : null;
+            if (keptTopics != null
+                    && adoptKeptBacklog(point, entry.firstTestPoint(), identity, keptTopics, false, true)) {
+                reusedCount++;
+                continue;
+            }
+
+            log.info("----- Pre-building backlog {}/{} (first used by test point {}: {}) -----",
+                    k + 1, plan.size(), entry.firstTestPoint() + 1, point.label());
+            buildAndStoreBacklog(point, entry.firstTestPoint(), identity, keptTopics, false, true,
+                    point.label() + " (pre-build " + (k + 1) + "/" + plan.size() + ")");
+            builtCount++;
+        }
+
+        int cooldownSeconds = workload.drainBacklogConfig.preBuildBacklogCooldownSeconds;
+        if (builtCount == 0) {
+            log.info("===== Pre-build complete (0 built, {} reused): all backlogs already present, skipping cooldown =====",
+                    reusedCount);
+        } else if (cooldownSeconds > 0 && !stopRequested.get()) {
+            log.info("===== Pre-build complete ({} built, {} reused): waiting {}s cooldown before test points =====",
+                    builtCount, reusedCount, cooldownSeconds);
+            sleepPreBuildCooldown(cooldownSeconds * 1000L);
+        } else {
+            log.info("===== Pre-build complete ({} built, {} reused): cooldown disabled =====",
+                    builtCount, reusedCount);
+        }
+    }
+
+    /** Post-prebuild cooldown wait. Protected so tests can observe its duration without sleeping. */
+    protected void sleepPreBuildCooldown(long millis) {
+        sleep(millis);
+    }
+
+    /** Union of topics across all currently retained backlogs, so cleanup never deletes them. */
+    private Set<String> allRetainedTopics() {
+        if (backlogs.isEmpty()) return Set.of();
+        Set<String> topics = new LinkedHashSet<>();
+        for (ReusableBacklog b : backlogs.values()) {
+            topics.addAll(b.topics);
+        }
+        return topics;
     }
 
     /**
@@ -221,7 +339,7 @@ public class DrainBacklogEngine extends BaseEngine {
         }
         DrainBacklogResult.TestOutcome outcome = runSingleTest(point, index, totalTests, identity, true);
         log.info("    Warm-up drained in {}s", outcome.drain.drainDurationMs / 1000);
-        releaseTestPointResources(backlog != null ? Set.copyOf(backlog.topics) : Set.of());
+        releaseTestPointResources(allRetainedTopics());
         log.info("----- WARM-UP DRAIN COMPLETE -----");
     }
 
@@ -241,7 +359,7 @@ public class DrainBacklogEngine extends BaseEngine {
             throw new IllegalStateException("No backlog to drain for test point " + (index + 1)
                     + ": with backlog reuse it is built before the test point");
         }
-        PreparedTopics prepared = prepareTopics(point, reused, null, identity, label);
+        PreparedTopics prepared = prepareTopics(point, reused, null, allRetainedTopics(), identity, label);
         List<String> allTopics = prepared.allTopics();
         List<String> backlogTopics = prepared.backlogTopics();
 
@@ -305,7 +423,7 @@ public class DrainBacklogEngine extends BaseEngine {
         }
 
         log.info("Pausing {}s before starting consumers", PRE_DRAIN_PAUSE_MS / 1000);
-        Sleeper.sleepOrStop(stopRequested, PRE_DRAIN_PAUSE_MS, true);
+        sleep(PRE_DRAIN_PAUSE_MS);
 
         // Create consumers now that backlog is built — topology was already planned upfront
         createConsumers();
@@ -380,7 +498,7 @@ public class DrainBacklogEngine extends BaseEngine {
                 long periodEndNanos = System.nanoTime() + dbc.sampleRateMillis * 1_000_000L;
                 long remainingMs;
                 while ((remainingMs = (periodEndNanos - System.nanoTime()) / 1_000_000) > 0) {
-                    Sleeper.sleepOrStop(stopRequested, Math.min(DRAIN_CHECK_INTERVAL_MS, remainingMs), true);
+                    sleep(Math.min(DRAIN_CHECK_INTERVAL_MS, remainingMs));
                     CountersStats counters = worker.getCountersStats();
                     long backlog = (priorRecords + counters.messagesSent()) * point.consumerGroupsPerTopic()
                             - counters.messagesReceived();
@@ -537,7 +655,7 @@ public class DrainBacklogEngine extends BaseEngine {
         long backlogMessages = 0;
 
         while (!stopRequested.get()) {
-            Sleeper.sleepOrStop(stopRequested, dbc.sampleRateMillis, true);
+            sleep(dbc.sampleRateMillis);
 
             // Stamp before the call: stats are reset near the start of a
             // (possibly slow) remote call, not when it returns.
@@ -595,30 +713,42 @@ public class DrainBacklogEngine extends BaseEngine {
 
     /**
      * With reuse: makes sure the backlog this point drains is on the cluster,
-     * building it if the current one can't be drained again and, with
-     * reuseTopic, no complete one is kept under its name. The build is
-     * outside the test point and recorded nowhere but the backlog's build
-     * time, which its first recorded drain reports.
+     * building it if no matching intact one is retained and, with reuseTopic,
+     * no complete one is kept under its name. The build is outside the test
+     * point and recorded nowhere but the backlog's build time, which its first
+     * recorded drain reports.
      */
     private void ensureBacklog(TestPoint point, int index, String identity, boolean forWarmUp)
             throws Exception {
         connect(point);
         if (reusableBacklogFor(identity) != null) return;
-        backlog = null;
+        if (workload.drainBacklogConfig.preBuildBacklogs) {
+            backlogs.remove(identity);
+        } else {
+            backlogs.clear();
+        }
         List<String> keptTopics = workload.drainBacklogConfig.reuseTopic
                 ? TopicReuse.topicNames(point, cluster.persistentTopicPrefix(), identity) : null;
-        if (keptTopics != null && adoptKeptBacklog(point, index, identity, keptTopics, forWarmUp)) return;
+        if (keptTopics != null && adoptKeptBacklog(point, index, identity, keptTopics, forWarmUp, false)) return;
         log.info("----- Building the backlog {} {} (not part of any test point) -----",
                 forWarmUp ? "for the warm-up of test point" : "before test point", index + 1);
-        // Its own entry in the planned topologies, apart from the test point's.
-        PreparedTopics prepared = prepareTopics(point, null, keptTopics, identity,
+        buildAndStoreBacklog(point, index, identity, keptTopics, forWarmUp, false,
                 point.label() + (forWarmUp ? " (warm-up backlog build)" : " (backlog build)"));
+    }
+
+    /** Builds one reusable backlog, stops its producers, waits for end offsets to settle, and stores it. */
+    private void buildAndStoreBacklog(TestPoint point, int index, String identity, List<String> keptTopics,
+                                      boolean forWarmUp, boolean preBuilt, String topologyLabel) throws Exception {
+        // Its own entry in the planned topologies, apart from the test point's.
+        PreparedTopics prepared = prepareTopics(point, null, keptTopics, allRetainedTopics(), identity, topologyLabel);
         DrainBacklogConfig dbc = point.drainBacklogConfig();
         var build = new DrainBacklogResult.DrainData();
         buildBacklog(point, dbc, dbc.buildRate > 0 ? dbc.buildRate : point.producerRate(),
                 new TestResult.PerformanceResults(), build);
-        backlog = finishBuildAndRecordBacklog(identity, index, point.label(), prepared.backlogTopics(),
-                point.kafkaConfig().transactionsEnabled(), forWarmUp, build.buildDurationMs);
+        ReusableBacklog recorded = finishBuildAndRecordBacklog(identity, index, point.label(),
+                prepared.backlogTopics(), point.kafkaConfig().transactionsEnabled(), forWarmUp, build.buildDurationMs);
+        recorded.preBuilt = preBuilt;
+        backlogs.put(identity, recorded);
     }
 
     /**
@@ -628,7 +758,7 @@ public class DrainBacklogEngine extends BaseEngine {
      * caller builds the backlog afresh.
      */
     private boolean adoptKeptBacklog(TestPoint point, int index, String identity, List<String> topics,
-                                     boolean forWarmUp) {
+                                     boolean forWarmUp, boolean preBuilt) {
         Set<String> existing = cluster.listTopicNames();
         List<String> present = topics.stream().filter(existing::contains).toList();
         boolean allPresent = present.size() == topics.size();
@@ -649,10 +779,12 @@ public class DrainBacklogEngine extends BaseEngine {
                 return false;
             }
             case TopicReuse.Usable usable -> {
-                backlog = ReusableBacklog.of(identity, index, point.label(), topics, usable.endOffsets());
-                backlog.records = usable.records();
-                backlog.builtForWarmUp = forWarmUp;
-                backlog.adopted = true;
+                ReusableBacklog adopted = ReusableBacklog.of(identity, index, point.label(), topics, usable.endOffsets());
+                adopted.records = usable.records();
+                adopted.builtForWarmUp = forWarmUp;
+                adopted.preBuilt = preBuilt;
+                adopted.adopted = true;
+                backlogs.put(identity, adopted);
                 log.info("----- Found a complete kept backlog in {}: {} records, no build needed -----",
                         topics, usable.records());
                 return true;
@@ -704,7 +836,7 @@ public class DrainBacklogEngine extends BaseEngine {
                                                           long checkIntervalMs) {
         Map<TopicPartition, Long> offsets = endOffsetsSupplier.get();
         for (int i = 0; i < OFFSET_SETTLE_MAX_CHECKS; i++) {
-            Sleeper.sleepOrStop(stopRequested, checkIntervalMs, true);
+            sleep(checkIntervalMs);
             Map<TopicPartition, Long> now = endOffsetsSupplier.get();
             if (now.equals(offsets)) {
                 return now;
@@ -719,8 +851,14 @@ public class DrainBacklogEngine extends BaseEngine {
     /** A backlog's origin, for log lines. */
     private static String describe(ReusableBacklog b) {
         if (b.adopted) {
-            return "kept in " + b.topics + ", found before " + (b.builtForWarmUp ? "the warm-up of " : "")
-                    + "test point " + (b.builtAtTestPoint + 1);
+            return b.preBuilt
+                    ? "kept in " + b.topics + ", pre-checked before test points"
+                    : "kept in " + b.topics + ", found before " + (b.builtForWarmUp ? "the warm-up of " : "")
+                            + "test point " + (b.builtAtTestPoint + 1);
+        }
+        if (b.preBuilt) {
+            return "pre-built before test points (first used by test point " + (b.builtAtTestPoint + 1)
+                    + ": " + b.builtAtLabel + ")";
         }
         return b.builtForWarmUp
                 ? "built for the warm-up of test point " + (b.builtAtTestPoint + 1)
@@ -740,17 +878,19 @@ public class DrainBacklogEngine extends BaseEngine {
     private record PreparedTopics(List<String> allTopics, List<String> backlogTopics) {}
 
     /**
-     * Clears what the previous test point left (keeping a reused backlog's
-     * topics), plans the topology and creates its topics. Shared by test
-     * points and the builds that run before them.
+     * Clears what the previous test point left (keeping every topic in
+     * {@code keepOnCluster}), plans the topology and creates its topics. Shared
+     * by test points and the builds that run before them.
      *
-     * @param keptTopics with reuseTopic, the names of the kept backlog about
-     *                   to be built (created here), else null
+     * @param keepOnCluster topics belonging to all currently retained backlogs
+     *                      that test-topic cleanup must not delete
+     * @param keptTopics    with reuseTopic, the names of the kept backlog about
+     *                      to be built (created here), else null
      */
     private PreparedTopics prepareTopics(TestPoint point, ReusableBacklog reused, List<String> keptTopics,
-                                         String identity, String label) throws Exception {
-        Set<String> existing = reused != null ? Set.copyOf(reused.topics) : Set.of();
-        cluster.deleteTestTopics(existing);
+                                         Set<String> keepOnCluster, String identity, String label) throws Exception {
+        Set<String> existingInputTopics = reused != null ? Set.copyOf(reused.topics) : Set.of();
+        cluster.deleteTestTopics(keepOnCluster);
         cluster.deleteTestGroups();
         cancelLeftoverFlinkJobs(point);
 
@@ -770,7 +910,7 @@ public class DrainBacklogEngine extends BaseEngine {
                 outputPartitionsPerTopic(point),
                 reused != null ? reused.topics : keptTopics);
         recordPlannedTopology(label, workload.engineConfig.printTopology);
-        List<String> allTopics = createPlannedTopics(existing,
+        List<String> allTopics = createPlannedTopics(existingInputTopics,
                 identity != null ? BacklogReuse.RETENTION_OVERRIDES : Map.of());
         List<String> backlogTopics = point.flink() != null
                 ? new ArrayList<>(plannedTopology.pipelineTopics().keySet())
@@ -788,20 +928,23 @@ public class DrainBacklogEngine extends BaseEngine {
      * Otherwise null, logging why.
      */
     private ReusableBacklog reusableBacklogFor(String identity) {
-        if (backlog == null) return null;
-        if (!backlog.identity.equals(identity)) {
-            log.info("Build settings differ from the backlog {}: building a new backlog", describe(backlog));
+        ReusableBacklog candidate = backlogs.get(identity);
+        if (candidate == null) {
+            if (!workload.drainBacklogConfig.preBuildBacklogs && !backlogs.isEmpty()) {
+                ReusableBacklog previous = backlogs.values().iterator().next();
+                log.info("Build settings differ from the backlog {}: building a new backlog", describe(previous));
+            }
             return null;
         }
         Set<String> existingTopics = cluster.listTopicNames();
-        BacklogReuse.Integrity integrity = existingTopics.containsAll(backlog.topics)
-                ? BacklogReuse.checkIntact(backlog, existingTopics,
-                        cluster.startOffsets(backlog.topics), cluster.endOffsets(backlog.topics))
-                : BacklogReuse.checkIntact(backlog, existingTopics, Map.of(), Map.of());
+        BacklogReuse.Integrity integrity = existingTopics.containsAll(candidate.topics)
+                ? BacklogReuse.checkIntact(candidate, existingTopics,
+                        cluster.startOffsets(candidate.topics), cluster.endOffsets(candidate.topics))
+                : BacklogReuse.checkIntact(candidate, existingTopics, Map.of(), Map.of());
         switch (integrity) {
             case BacklogReuse.NotIntact notIntact -> {
                 // Callers say what follows: a build, or a failed test point.
-                log.warn("Cannot reuse the backlog {} ({})", describe(backlog), notIntact.reason());
+                log.warn("Cannot reuse the backlog {} ({})", describe(candidate), notIntact.reason());
                 return null;
             }
             case BacklogReuse.Intact intact -> {
@@ -810,12 +953,12 @@ public class DrainBacklogEngine extends BaseEngine {
                     // Drain what is there, so the counts stay exact.
                     log.warn("    {} records were appended to the backlog {} since it was recorded"
                                     + " (within the allowed margin): draining {} records",
-                            intact.appended(), describe(backlog), backlog.records + intact.appended());
-                    backlog.records += intact.appended();
-                    backlog.endOffsets.clear();
-                    intact.endOffsets().forEach((tp, offset) -> backlog.endOffsets.put(tp.toString(), offset));
+                            intact.appended(), describe(candidate), candidate.records + intact.appended());
+                    candidate.records += intact.appended();
+                    candidate.endOffsets.clear();
+                    intact.endOffsets().forEach((tp, offset) -> candidate.endOffsets.put(tp.toString(), offset));
                 }
-                return backlog;
+                return candidate;
             }
         }
     }
@@ -860,7 +1003,7 @@ public class DrainBacklogEngine extends BaseEngine {
                 drainTimeoutMinutes > 0 ? now + drainTimeoutMinutes * 60_000L : Long.MAX_VALUE,
                 drainIdleSeconds > 0 ? now + drainIdleSeconds * 1000L : Long.MAX_VALUE);
         while (System.currentTimeMillis() < deadline) {
-            Sleeper.sleepOrStop(stopRequested, FIRST_RECEIVE_CHECK_INTERVAL_MS, true);
+            sleep(FIRST_RECEIVE_CHECK_INTERVAL_MS);
             if (worker.getCountersStats().messagesReceived() > baselineRecv) {
                 break;
             }

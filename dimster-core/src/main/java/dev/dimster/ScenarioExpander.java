@@ -232,6 +232,9 @@ public class ScenarioExpander {
     public static List<TestPoint> expand(BaseWorkload base, List<Scenario> scenarios,
                                           KafkaConfig fileConfig, DrainBacklogConfig drainDefaults,
                                           ExploreConfig exploreDefaults, RunConfig runDefaults) {
+        if (drainDefaults != null) {
+            drainDefaults.validateWorkload();
+        }
         if (scenarios == null || scenarios.isEmpty()) {
             return List.of(fromBase(base, fileConfig, drainDefaults, exploreDefaults, runDefaults));
         }

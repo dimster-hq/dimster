@@ -2,6 +2,7 @@ package dev.dimster.engines.drainbacklog;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import com.fasterxml.jackson.annotation.JsonPropertyOrder;
 
@@ -25,6 +26,12 @@ public class DrainBacklogResult {
      */
     @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
     public ReusableBacklog reusableBacklog;
+    /**
+     * With preBuildBacklogs, the pre-built backlogs still needed by remaining test points,
+     * keyed by build identity. Only present in the in-progress result for resume.
+     */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_EMPTY)
+    public Map<String, ReusableBacklog> preBuiltBacklogs;
 
     @JsonPropertyOrder({"name", "beginTime", "endTime", "tests"})
     public static class ScenarioResult {

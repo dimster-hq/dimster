@@ -235,6 +235,65 @@ public class BacklogReuseTest {
     }
 
     @Test
+    public void pre_build_settings_do_not_change_identity_or_persistent_prefix() throws Exception {
+        // Both scenario-based and base-only (no scenarios) workloads must keep identical
+        // identities and kept-topic hashes when preBuildBacklogs or its cooldown changes.
+        TestPoint plainScenario = points("scenarios:\n  - name: s\n").get(0);
+        DrainBacklogWorkload preBuildScenarioWl = YAML.readValue(BASE.replace(
+                "reuseBacklog: true",
+                "reuseBacklog: true\n  preBuildBacklogs: true\n  preBuildBacklogCooldownSeconds: 120")
+                + "scenarios:\n  - name: s\n", DrainBacklogWorkload.class);
+        TestPoint preBuildScenario = ScenarioExpander.expand(
+                preBuildScenarioWl.baseWorkload, preBuildScenarioWl.scenarios, null,
+                preBuildScenarioWl.drainBacklogConfig).get(0);
+        assertEquals(BacklogReuse.identity(plainScenario), BacklogReuse.identity(preBuildScenario));
+        assertEquals(persistentPrefix(plainScenario), persistentPrefix(preBuildScenario));
+
+        TestPoint plainBase = points("").get(0);
+        DrainBacklogWorkload preBuildBaseWl = YAML.readValue(BASE.replace(
+                "reuseBacklog: true",
+                "reuseTopic: true\n  preBuildBacklogs: true\n  preBuildBacklogCooldownSeconds: 0"),
+                DrainBacklogWorkload.class);
+        TestPoint preBuildBase = ScenarioExpander.expand(
+                preBuildBaseWl.baseWorkload, preBuildBaseWl.scenarios, null,
+                preBuildBaseWl.drainBacklogConfig).get(0);
+        assertEquals(BacklogReuse.identity(plainBase), BacklogReuse.identity(preBuildBase));
+        assertEquals(persistentPrefix(plainBase), persistentPrefix(preBuildBase));
+    }
+
+    @Test
+    public void pre_build_plan_deduplicates_in_first_appearance_order_and_respects_start_index() {
+        List<String> ids = List.of("A", "B", "A", "C", "B");
+        assertEquals(List.of(
+                new BacklogReuse.PreBuildEntry("A", 0),
+                new BacklogReuse.PreBuildEntry("B", 1),
+                new BacklogReuse.PreBuildEntry("C", 3)),
+                BacklogReuse.preBuildPlan(ids, 0));
+        assertEquals(List.of(
+                new BacklogReuse.PreBuildEntry("A", 2),
+                new BacklogReuse.PreBuildEntry("C", 3),
+                new BacklogReuse.PreBuildEntry("B", 4)),
+                BacklogReuse.preBuildPlan(ids, 2));
+        assertEquals(List.of(), BacklogReuse.preBuildPlan(ids, 5));
+    }
+
+    @Test
+    public void retained_identities_after_handles_single_and_pre_build_modes() {
+        List<String> ids = List.of("A", "B", "A", "A");
+        // Without pre-build: only keep when the immediately following test point matches.
+        assertEquals(Set.of(), BacklogReuse.retainedIdentitiesAfter(ids, 0, false));
+        assertEquals(Set.of(), BacklogReuse.retainedIdentitiesAfter(ids, 1, false));
+        assertEquals(Set.of("A"), BacklogReuse.retainedIdentitiesAfter(ids, 2, false));
+        assertEquals(Set.of(), BacklogReuse.retainedIdentitiesAfter(ids, 3, false));
+
+        // With pre-build: keep every identity still needed by any later test point.
+        assertEquals(Set.of("B", "A"), BacklogReuse.retainedIdentitiesAfter(ids, 0, true));
+        assertEquals(Set.of("A"), BacklogReuse.retainedIdentitiesAfter(ids, 1, true));
+        assertEquals(Set.of("A"), BacklogReuse.retainedIdentitiesAfter(ids, 2, true));
+        assertEquals(Set.of(), BacklogReuse.retainedIdentitiesAfter(ids, 3, true));
+    }
+
+    @Test
     public void reuse_topic_rejects_transactional_producers() throws Exception {
         var pts = points("""
                 scenarios:

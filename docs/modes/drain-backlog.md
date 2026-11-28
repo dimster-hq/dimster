@@ -68,6 +68,8 @@ drainBacklogConfig:
 | `warmup` | false   | Run the workload's first test point once before it, unrecorded; see [Warm-up](#warm-up). Workload-level only: not settable in scenarios. |
 | `reuseBacklog` | false   | Drain one backlog in several test points; see [Reusing a backlog](#reusing-a-backlog). Not sweepable. |
 | `reuseTopic` | false   | Keep backlogs on the cluster and drain them in any later test point, workload or run with the same build settings; see [Keeping backlogs across workloads and runs](#keeping-backlogs-across-workloads-and-runs). Not sweepable. |
+| `preBuildBacklogs` | false | Build every distinct backlog the workload needs upfront before any warm-up or test point runs; requires `reuseBacklog` or `reuseTopic`. See [Pre-building backlogs](#pre-building-backlogs). Not sweepable. |
+| `preBuildBacklogCooldownSeconds` | 60 | Seconds to wait after pre-building backlogs before starting warm-up or test points (0 disables). Skipped when no backlog was built. Not sweepable. |
 | `settleTimeoutMinutes` | 10      | How long to wait for every partition to have a full ISR and its preferred leader before a drain that follows a `beforeDrain` hook or reuses a backlog. Not sweepable. |
 
 ## Workload Example
@@ -293,6 +295,29 @@ A Dimster upgrade that adds a build-side workload setting changes the hash, so t
 Kept topics survive a `dimster deploy` that only restarts Kafka, such as a new broker config or heap size, so a campaign that redeploys with a different broker config before each run drains the same backlogs. A redeploy that changes the brokers' storage deletes them along with the rest of Kafka's data; see [deploy](../reference/cli.md#deploy).
 
 Broker config isn't part of the build settings, so a kept backlog is drained whatever the brokers' config is. That is what a comparison of broker read paths needs. Keeping broker defaults that shape the data on disk consistent is up to you: a backlog built under one broker-level `compression.type` or `log.segment.bytes` is drained as-is under another.
+
+## Pre-building backlogs
+
+With `reuseBacklog` or `reuseTopic` alone, each distinct backlog is built right before the first test point that needs it, inside that scenario's time window. Broker and worker CPU or disk activity from the build can therefore appear right before the first drain in Prometheus and bleed into its rolling-rate metrics, while later drains of the same backlog have no preceding build.
+
+With `preBuildBacklogs: true` (requires `reuseBacklog: true` or `reuseTopic: true`), the coordinator ensures every distinct backlog needed by the workload upfront, in first-appearance order, before any warm-up or test point begins and outside every scenario's time window. Once all builds finish, it waits `preBuildBacklogCooldownSeconds` (default `60`; `0` disables) so broker and worker activity from building settles before measurements begin. If zero backlogs had to be built — for example, every kept topic already existed on the cluster under `reuseTopic`, or every remaining backlog survived intact across `dimster resume` — the cooldown is skipped.
+
+```yaml
+drainBacklogConfig:
+  backlogSizeGB: 20
+  buildRate: 200000
+  reuseBacklog: true
+  preBuildBacklogs: true
+  preBuildBacklogCooldownSeconds: 60
+  warmup: true
+```
+
+Things to know:
+
+- **Disk space with `reuseBacklog`**: every distinct backlog in the workload lives on the cluster at the same time until its last test point finishes (which also lets non-adjacent test points share a backlog). Each backlog's topics are deleted right after the last test point that uses it. Size broker storage for all distinct backlogs simultaneously. With `reuseTopic`, kept topics remain on the cluster as usual.
+- **Warm-up**: `warmup: true` runs after the pre-build phase and its cooldown, draining the first test point's already pre-built backlog without deleting any other pre-built backlogs.
+- **Resume**: `dimster resume` carries remaining pre-built backlogs forward in the in-progress checkpoint and only rebuilds (and runs the cooldown for) backlogs that are missing or no longer intact.
+- **Hash compatibility**: neither `preBuildBacklogs` nor `preBuildBacklogCooldownSeconds` affects a backlog's build identity or its `reuseTopic` topic names.
 
 ## Results
 
