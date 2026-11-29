@@ -12,6 +12,8 @@ dimster explore <env> -k <kafka-config> -w <workload> [-s <system>]
 - `-w` / `--workload` -- Path to explore workload YAML.
 - `-s` / `--system` -- Optional label for the system under test (falls back to system field in env, or null if not defined in env).
 
+Worker assignment (`mixed` vs. `separated`, producer/consumer ratio or explicit counts) is configured on the environment under `workers.assignment` in `dimster-config.yaml`. See the [dimster-config.yaml reference](../reference/dimster-config.md#workersassignment).
+
 ## The Three Phases
 
 ### Phase 1 -- Ramp

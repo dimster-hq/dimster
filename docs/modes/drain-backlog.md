@@ -12,6 +12,8 @@ dimster drain-backlog <env> -k <kafka-config> -w <workload> [-s <system>]
 - `-w` / `--workload` -- Path to drain-backlog workload YAML.
 - `-s` / `--system` -- Label for the system under test.
 
+Worker assignment (`mixed` vs. `separated`, producer/consumer ratio or explicit counts) is configured on the environment under `workers.assignment` in `dimster-config.yaml`. See the [dimster-config.yaml reference](../reference/dimster-config.md#workersassignment).
+
 ## Phases
 
 ### Phase 1 -- Build

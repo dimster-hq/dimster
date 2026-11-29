@@ -114,6 +114,27 @@ fn workload_uses_flink(content: &str) -> bool {
             .is_some_and(|scenarios| scenarios.iter().any(has_flink))
 }
 
+/// Formats the configured worker assignment for CLI startup output, or returns
+/// `None` when the env leaves assignment unset (coordinator defaults to mixed).
+fn format_worker_assignment(
+    mode: Option<&str>,
+    ratio: Option<&str>,
+    producers: Option<u32>,
+    consumers: Option<u32>,
+) -> Option<String> {
+    let mode = mode?;
+    if matches!(mode, "separated" | "ensemble") {
+        let detail = match (producers, consumers, ratio) {
+            (Some(p), Some(c), _) => format!("{} producer, {} consumer", p, c),
+            (_, _, Some(r)) => format!("ratio {}", r),
+            _ => "1:1 default".to_string(),
+        };
+        Some(format!("{} ({})", mode, detail))
+    } else {
+        Some(mode.to_string())
+    }
+}
+
 pub struct RunArgs {
     pub mode: String,
     pub kafka_config: Option<String>,
@@ -276,6 +297,14 @@ pub fn run(
         bail!("No worker pods found. Run 'dimster deploy' first.");
     }
     println!("    Found {} worker(s)", workers.len());
+    if let Some(summary) = format_worker_assignment(
+        args.worker_assignment.as_deref(),
+        args.worker_ratio.as_deref(),
+        args.producer_workers,
+        args.consumer_workers,
+    ) {
+        println!("    Worker assignment: {}", summary);
+    }
 
     // Discover the broker count once. Reused below for both the PLAINTEXT
     // bootstrap list and (when TLS is on) the SSL bootstrap list, so we
@@ -1503,6 +1532,58 @@ mod tests {
         };
         let json: serde_json::Value = serde_json::to_value(&request).unwrap();
         assert_eq!(json["topicTag"], "localB");
+    }
+
+    #[test]
+    fn run_request_serializes_worker_assignment_fields_for_coordinator() {
+        // Wire field names must match Java RunRequest(topology, workerRatio,
+        // producerWorkers, consumerWorkers).
+        let explicit = RunRequest {
+            mode: "drain-backlog".into(),
+            worker_assignment: Some("separated".into()),
+            producer_workers: Some(1),
+            consumer_workers: Some(1),
+            ..Default::default()
+        };
+        let json: serde_json::Value = serde_json::to_value(&explicit).unwrap();
+        assert_eq!(json["mode"], "drain-backlog");
+        assert_eq!(json["topology"], "separated");
+        assert_eq!(json["producerWorkers"], 1);
+        assert_eq!(json["consumerWorkers"], 1);
+        assert!(json.get("workerRatio").is_none());
+
+        let ratio = RunRequest {
+            mode: "explore".into(),
+            worker_assignment: Some("separated".into()),
+            worker_ratio: Some("1:2".into()),
+            ..Default::default()
+        };
+        let ratio_json: serde_json::Value = serde_json::to_value(&ratio).unwrap();
+        assert_eq!(ratio_json["topology"], "separated");
+        assert_eq!(ratio_json["workerRatio"], "1:2");
+        assert!(ratio_json.get("producerWorkers").is_none());
+        assert!(ratio_json.get("consumerWorkers").is_none());
+    }
+
+    #[test]
+    fn format_worker_assignment_describes_active_mode() {
+        assert_eq!(format_worker_assignment(None, None, None, None), None);
+        assert_eq!(
+            format_worker_assignment(Some("mixed"), None, None, None).as_deref(),
+            Some("mixed")
+        );
+        assert_eq!(
+            format_worker_assignment(Some("separated"), None, Some(1), Some(1)).as_deref(),
+            Some("separated (1 producer, 1 consumer)")
+        );
+        assert_eq!(
+            format_worker_assignment(Some("separated"), Some("1:2"), None, None).as_deref(),
+            Some("separated (ratio 1:2)")
+        );
+        assert_eq!(
+            format_worker_assignment(Some("separated"), None, None, None).as_deref(),
+            Some("separated (1:1 default)")
+        );
     }
 
     #[test]

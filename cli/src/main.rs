@@ -574,22 +574,9 @@ fn run_command(cli: Cli) -> Result<()> {
                      (only --modify can omit it)"
                 );
             }
-            // Worker assignment lives under workers.assignment in the env
-            // config — pull each field out so the run request can carry
-            // them through to the coordinator.
-            let assignment = config
-                .get_env(&env)?
-                .workers
-                .as_ref()
-                .and_then(|w| w.assignment.clone())
-                .unwrap_or_default();
             let run_args = commands::run::RunArgs {
                 kafka_config,
                 workloads,
-                worker_assignment: assignment.mode,
-                worker_ratio: assignment.ratio,
-                producer_workers: assignment.producers,
-                consumer_workers: assignment.consumers,
                 metadata,
                 extra_dimensions,
                 ..env_run_args(&config, &env, "run", metrics.resolve(&config, &env))?
@@ -647,6 +634,19 @@ fn run_command(cli: Cli) -> Result<()> {
             let kubectl = require_kubectl(&config, &env)?;
             if !std::path::Path::new(&workload).exists() {
                 anyhow::bail!("Correctness workload not found: {}", workload);
+            }
+            if let Some(assignment) = config
+                .get_env(&env)?
+                .workers
+                .as_ref()
+                .and_then(|w| w.assignment.as_ref())
+                .filter(|a| a.is_separated())
+            {
+                println!(
+                    "    Note: ignoring workers.assignment (mode: {}) for correctness mode \
+                     (producers and consumers are co-located per topic).",
+                    assignment.mode.as_deref().unwrap_or("separated")
+                );
             }
             let workload_path = workload;
             let run_args = commands::run::RunArgs {
@@ -940,10 +940,14 @@ fn run_command(cli: Cli) -> Result<()> {
 
 /// The run settings every run mode takes from the env: its labels, its Kafka
 /// (following a `deploy: external-env` reference to the env hosting it), its
-/// topic tag and the broker config captured into the results (that of its
-/// last deploy, see `broker_settings`). Callers fill in
+/// topic tag, its worker assignment, and the broker config captured into the
+/// results (that of its last deploy, see `broker_settings`). Callers fill in
 /// the run's own inputs (workloads, kafka config, annotations) with struct
-/// update syntax; worker assignment is left for `dimster run` to set.
+/// update syntax.
+///
+/// `correctness` mode always uses mixed assignment because each topic's
+/// producers and consumers must co-locate on the same worker to share the
+/// message tracker.
 fn env_run_args(
     config: &DimsterConfig,
     env: &str,
@@ -952,14 +956,23 @@ fn env_run_args(
 ) -> Result<commands::run::RunArgs> {
     let env_config = config.get_env(env)?;
     let (broker_config, extra_config) = broker_settings(config, env_config, env)?;
+    let assignment = if mode == "correctness" {
+        config::WorkerAssignmentConfig::default()
+    } else {
+        env_config
+            .workers
+            .as_ref()
+            .and_then(|w| w.assignment.clone())
+            .unwrap_or_default()
+    };
     Ok(commands::run::RunArgs {
         mode: mode.to_string(),
         kafka_config: None,
         workloads: Vec::new(),
-        worker_assignment: None,
-        worker_ratio: None,
-        producer_workers: None,
-        consumer_workers: None,
+        worker_assignment: assignment.mode,
+        worker_ratio: assignment.ratio,
+        producer_workers: assignment.producers,
+        consumer_workers: assignment.consumers,
         system: env_config.system.clone(),
         environment: env.to_string(),
         hardware: env_config.hardware.clone(),
@@ -1333,5 +1346,63 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["dimster", "dashboard"]).is_err());
         assert!(Cli::try_parse_from(["dimster", "dashboard", "local"]).is_ok());
+    }
+
+    #[test]
+    fn env_run_args_forwards_worker_assignment_for_run_explore_and_drain_backlog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg: DimsterConfig = serde_yaml::from_str(&format!(
+            r#"
+results:
+  dir: {}
+environments:
+  separatedEnv:
+    workers:
+      replicas: 2
+      assignment:
+        mode: separated
+        producers: 1
+        consumers: 1
+  ratioEnv:
+    workers:
+      replicas: 3
+      assignment:
+        mode: separated
+        ratio: "1:2"
+  defaultEnv:
+    workers:
+      replicas: 2
+"#,
+            tmp.path().display()
+        ))
+        .unwrap();
+
+        for mode in ["run", "drain-backlog", "explore"] {
+            let args = env_run_args(&cfg, "separatedEnv", mode, vec![]).unwrap();
+            assert_eq!(args.worker_assignment.as_deref(), Some("separated"), "mode={mode}");
+            assert_eq!(args.worker_ratio, None, "mode={mode}");
+            assert_eq!(args.producer_workers, Some(1), "mode={mode}");
+            assert_eq!(args.consumer_workers, Some(1), "mode={mode}");
+
+            let ratio_args = env_run_args(&cfg, "ratioEnv", mode, vec![]).unwrap();
+            assert_eq!(ratio_args.worker_assignment.as_deref(), Some("separated"), "mode={mode}");
+            assert_eq!(ratio_args.worker_ratio.as_deref(), Some("1:2"), "mode={mode}");
+            assert_eq!(ratio_args.producer_workers, None, "mode={mode}");
+            assert_eq!(ratio_args.consumer_workers, None, "mode={mode}");
+
+            let default_args = env_run_args(&cfg, "defaultEnv", mode, vec![]).unwrap();
+            assert_eq!(default_args.worker_assignment, None, "mode={mode}");
+            assert_eq!(default_args.worker_ratio, None, "mode={mode}");
+            assert_eq!(default_args.producer_workers, None, "mode={mode}");
+            assert_eq!(default_args.consumer_workers, None, "mode={mode}");
+        }
+
+        // Correctness co-locates producers and consumers per topic, so it omits
+        // separated worker assignment and runs mixed across all workers.
+        let corr = env_run_args(&cfg, "separatedEnv", "correctness", vec![]).unwrap();
+        assert_eq!(corr.worker_assignment, None);
+        assert_eq!(corr.worker_ratio, None);
+        assert_eq!(corr.producer_workers, None);
+        assert_eq!(corr.consumer_workers, None);
     }
 }

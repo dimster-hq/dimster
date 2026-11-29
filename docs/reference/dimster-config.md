@@ -272,7 +272,7 @@ When `replicas` is 1, a single-broker ConfigMap is automatically applied with ad
 
 #### workers.assignment
 
-Controls whether each worker pod runs both producers and consumers (`mixed`) or whether producer and consumer roles are pinned to dedicated workers (`separated`). Forwarded to the coordinator on each `dimster run`.
+Controls whether each worker pod runs both producers and consumers (`mixed`) or whether producer and consumer roles are pinned to dedicated workers (`separated`). Forwarded to the coordinator on `dimster run`, `dimster drain-backlog`, and `dimster explore`. Ignored by `dimster correctness`, which co-locates each topic's producers and consumers on the same worker and always uses `mixed` assignment across all workers.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
