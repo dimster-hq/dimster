@@ -25,6 +25,11 @@ spec:
             - --path.rootfs=/host/root
             - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|var/lib/docker/.+|var/lib/kubelet/.+)($|/)
             - --collector.netclass.ignored-devices=^(veth.*)$
+            # The default vmstat fields (oom_kill, pgpg*, pswp*, *fault) plus
+            # page-cache refaults and reclaim, so that cache thrash (a working
+            # set larger than the page cache, or readahead evicting pages still
+            # in use) shows on the system dashboard's Memory row.
+            - --collector.vmstat.fields=^(oom_kill|pgpg|pswp|pg.*fault|workingset_(refault|activate)_file|pgscan_(kswapd|direct)|pgsteal_(kswapd|direct)).*
           ports:
             - containerPort: 9100
               hostPort: 9100

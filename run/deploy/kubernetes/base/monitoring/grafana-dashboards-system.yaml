@@ -221,7 +221,7 @@ data:
           "title": "Pressure Stall Information (CPU)",
           "description": "Fraction of time tasks were waiting for CPU — non-zero indicates CPU contention",
           "type": "timeseries",
-          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 22 },
+          "gridPos": { "h": 8, "w": 8, "x": 0, "y": 22 },
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
           "fieldConfig": {
             "defaults": {
@@ -239,7 +239,7 @@ data:
           "title": "Pressure Stall Information (Memory & IO)",
           "description": "Fraction of time tasks were stalled on memory or I/O",
           "type": "timeseries",
-          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 22 },
+          "gridPos": { "h": 8, "w": 8, "x": 8, "y": 22 },
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
           "fieldConfig": {
             "defaults": {
@@ -254,6 +254,25 @@ data:
             { "expr": "rate(node_pressure_memory_stalled_seconds_total{instance=~\"$instance\"}[1m])", "legendFormat": "memory full {{instance}}" },
             { "expr": "rate(node_pressure_io_waiting_seconds_total{instance=~\"$instance\"}[1m])", "legendFormat": "io some {{instance}}" },
             { "expr": "rate(node_pressure_io_stalled_seconds_total{instance=~\"$instance\"}[1m])", "legendFormat": "io full {{instance}}" }
+          ]
+        },
+        {
+          "title": "Run Queue Wait (tasks waiting, avg per CPU)",
+          "description": "Time runnable tasks spent waiting for a CPU, per second, averaged over the CPUs (node_schedstat): the mean number of tasks queued behind each CPU. PSI CPU says how often anything waited; this says how many. Node-wide: on a shared node it counts every pod's threads",
+          "type": "timeseries",
+          "gridPos": { "h": 8, "w": 8, "x": 16, "y": 22 },
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "min": 0,
+              "custom": { "drawStyle": "line", "lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": true }
+            },
+            "overrides": []
+          },
+          "targets": [
+            { "expr": "avg by (instance) (rate(node_schedstat_waiting_seconds_total{instance=~\"$instance\"}[1m]))", "legendFormat": "avg {{instance}}" },
+            { "expr": "max by (instance) (rate(node_schedstat_waiting_seconds_total{instance=~\"$instance\"}[1m]))", "legendFormat": "busiest CPU {{instance}}" }
           ]
         },
 
@@ -350,7 +369,7 @@ data:
         {
           "title": "Kernel Page I/O (rate/s)",
           "type": "timeseries",
-          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 47 },
+          "gridPos": { "h": 8, "w": 8, "x": 0, "y": 47 },
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
           "fieldConfig": {
             "defaults": {
@@ -368,7 +387,7 @@ data:
         {
           "title": "Dirty & Writeback Memory",
           "type": "timeseries",
-          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 47 },
+          "gridPos": { "h": 8, "w": 8, "x": 8, "y": 47 },
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
           "fieldConfig": {
             "defaults": {
@@ -381,6 +400,29 @@ data:
             { "expr": "node_memory_Dirty_bytes{instance=~\"$instance\"}", "legendFormat": "dirty {{instance}}" },
             { "expr": "node_memory_Writeback_bytes{instance=~\"$instance\"}", "legendFormat": "writeback {{instance}}" },
             { "expr": "node_memory_Slab_bytes{instance=~\"$instance\"}", "legendFormat": "slab {{instance}}" }
+          ]
+        },
+        {
+          "title": "Page Cache Refaults & Reclaim (rate/s)",
+          "description": "Pages per second (node_vmstat; needs node-exporter's --collector.vmstat.fields to include them). refaults: file pages read again soon after being evicted, so the page cache is too small for what is read (cache thrash); activations: refaults hot enough to go straight to the active list. scanned and reclaimed: pages kswapd (background) or allocating tasks (direct, which stalls them) looked at and freed. Excessive readahead that evicts hot pages shows here",
+          "type": "timeseries",
+          "gridPos": { "h": 8, "w": 8, "x": 16, "y": 47 },
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "min": 0,
+              "custom": { "drawStyle": "line", "lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": true }
+            },
+            "overrides": []
+          },
+          "targets": [
+            { "expr": "rate(node_vmstat_workingset_refault_file{instance=~\"$instance\"}[1m])", "legendFormat": "refaults {{instance}}" },
+            { "expr": "rate(node_vmstat_workingset_activate_file{instance=~\"$instance\"}[1m])", "legendFormat": "refault activations {{instance}}" },
+            { "expr": "rate(node_vmstat_pgscan_kswapd{instance=~\"$instance\"}[1m])", "legendFormat": "scanned kswapd {{instance}}" },
+            { "expr": "rate(node_vmstat_pgscan_direct{instance=~\"$instance\"}[1m])", "legendFormat": "scanned direct {{instance}}" },
+            { "expr": "rate(node_vmstat_pgsteal_kswapd{instance=~\"$instance\"}[1m])", "legendFormat": "reclaimed kswapd {{instance}}" },
+            { "expr": "rate(node_vmstat_pgsteal_direct{instance=~\"$instance\"}[1m])", "legendFormat": "reclaimed direct {{instance}}" }
           ]
         },
 
@@ -513,8 +555,9 @@ data:
         },
         {
           "title": "Disk I/O Queue Depth",
+          "description": "Mean I/Os in flight over the last minute (weighted I/O time per second), and the I/Os in flight at each scrape (io_now), reads and writes together",
           "type": "timeseries",
-          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 88 },
+          "gridPos": { "h": 8, "w": 8, "x": 0, "y": 88 },
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
           "fieldConfig": {
             "defaults": {
@@ -524,14 +567,34 @@ data:
             "overrides": []
           },
           "targets": [
-            { "expr": "rate(node_disk_io_time_weighted_seconds_total{instance=~\"$instance\"}[1m])", "legendFormat": "{{device}} {{instance}}" }
+            { "expr": "rate(node_disk_io_time_weighted_seconds_total{instance=~\"$instance\"}[1m])", "legendFormat": "{{device}} {{instance}}" },
+            { "expr": "node_disk_io_now{instance=~\"$instance\"}", "legendFormat": "in flight now {{device}} {{instance}}" }
+          ]
+        },
+        {
+          "title": "Disk Merges (rate/s)",
+          "description": "Requests merged into an adjacent request before reaching the device (/proc/diskstats). A merge saves an I/O, so reads completed + merged is what was asked of the block layer. Only request-based queues (nvme, sd, virtio) merge: a bio-based dm device (dm-delay volumes) shows 0, and its merges appear on the disk under it. Adjacent reads joined above the block layer (one page-cache read covering contiguous missing pages) aren't merges: they show only as a larger Avg I/O Size",
+          "type": "timeseries",
+          "gridPos": { "h": 8, "w": 8, "x": 8, "y": 88 },
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "min": 0,
+              "custom": { "drawStyle": "line", "lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": true }
+            },
+            "overrides": []
+          },
+          "targets": [
+            { "expr": "rate(node_disk_reads_merged_total{instance=~\"$instance\"}[1m])", "legendFormat": "reads merged {{device}} {{instance}}" },
+            { "expr": "rate(node_disk_writes_merged_total{instance=~\"$instance\"}[1m])", "legendFormat": "writes merged {{device}} {{instance}}" }
           ]
         },
         {
           "title": "Discard Operations (rate/s)",
           "description": "TRIM/discard operations — relevant for SSDs",
           "type": "timeseries",
-          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 88 },
+          "gridPos": { "h": 8, "w": 8, "x": 16, "y": 88 },
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
           "fieldConfig": {
             "defaults": {
