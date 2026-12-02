@@ -6,6 +6,7 @@ import static org.junit.Assert.assertTrue;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -124,6 +125,97 @@ public class LocalWorkerProducerRestartTest {
         worker.close();
     }
 
+    @Test
+    public void pauseAndFlushWaitsForInFlightSendBeforeFlushing() throws Exception {
+        LocalWorker worker = new LocalWorker(false);
+        CountDownLatch sendEntered = new CountDownLatch(1);
+        CountDownLatch releaseSend = new CountDownLatch(1);
+        CompletingRawProducer raw = new CompletingRawProducer(1, sendEntered, releaseSend);
+        KafkaProducerWrapper wrapper = new KafkaProducerWrapper(
+                raw, "orders", "producer-orders-i0", 0, new int[0], false);
+        setField(worker, "producers", new ArrayList<>(List.of(wrapper)));
+        worker.setDataset(DatasetResolver.payloadDataset(32, 0.5, 4, null));
+
+        worker.startLoad(new ProducerWorkAssignment(
+                10_000.0, MessageDistributorType.NO_KEY, 1, 1.0));
+        assertTrue("producer should enter send", sendEntered.await(5, TimeUnit.SECONDS));
+
+        worker.pauseProducers();
+        CompletableFuture<Void> flushFuture = CompletableFuture.runAsync(() -> {
+            try {
+                worker.flushProducers();
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        });
+
+        // flushProducers must wait for the in-progress send() to finish and park before flushing.
+        Thread.sleep(50);
+        assertFalse("flush must not run while producer is still inside send()", flushFuture.isDone());
+        assertEquals(0, raw.flushCount.get());
+
+        releaseSend.countDown();
+        flushFuture.get(5, TimeUnit.SECONDS);
+        assertEquals("producer must be flushed once", 1, raw.flushCount.get());
+        int countAfterFlush = raw.sendCount.get();
+
+        // No sends may happen while paused after flush.
+        Thread.sleep(100);
+        assertEquals("paused producer must not send after flush", countAfterFlush, raw.sendCount.get());
+
+        // Resuming wakes the producer immediately and resumes sending.
+        worker.resumeProducers();
+        long deadline = System.currentTimeMillis() + 2_000;
+        while (raw.sendCount.get() < countAfterFlush + 10 && System.currentTimeMillis() < deadline) {
+            Thread.sleep(5);
+        }
+        assertTrue("resumed producer should continue sending", raw.sendCount.get() >= countAfterFlush + 10);
+
+        worker.stopAll();
+        worker.awaitStopComplete(Duration.ofSeconds(5));
+        worker.close();
+    }
+
+    @Test
+    public void pauseUnparksParkedProducerAndStopAllDoesNotLeakExtraSend() throws Exception {
+        LocalWorker worker = new LocalWorker(false);
+        CompletingRawProducer slow = new CompletingRawProducer(1);
+        KafkaProducerWrapper wrapper = new KafkaProducerWrapper(
+                slow, "slow", "producer-slow-i0", 0, new int[0], false);
+        setField(worker, "producers", new ArrayList<>(List.of(wrapper)));
+        worker.setDataset(DatasetResolver.payloadDataset(32, 0.5, 4, null));
+
+        // 0.05 msg/s = 20s between sends; producer immediately parks after first send.
+        worker.startLoad(new ProducerWorkAssignment(
+                0.05, MessageDistributorType.NO_KEY, 1, 1.0));
+        assertTrue("first record should be sent", slow.reachedTarget.await(5, TimeUnit.SECONDS));
+        Thread.sleep(50);
+
+        long startMs = System.currentTimeMillis();
+        worker.pauseProducers();
+        worker.flushProducers();
+        long flushElapsedMs = System.currentTimeMillis() - startMs;
+        assertTrue("pause + flush should unpark and finish promptly, took " + flushElapsedMs + " ms",
+                flushElapsedMs < 2_000);
+        assertEquals(1, slow.flushCount.get());
+        int countAfterFlush = slow.sendCount.get();
+
+        // stopAll on paused producers must not allow a send to slip through before close.
+        long stopStartMs = System.currentTimeMillis();
+        worker.stopAll();
+        long stopDeadline = stopStartMs + 5_000;
+        while (!worker.isStopComplete() && System.currentTimeMillis() < stopDeadline) {
+            Thread.sleep(10);
+        }
+        assertTrue("stopAll must complete", worker.isStopComplete());
+        long stopElapsedMs = System.currentTimeMillis() - stopStartMs;
+        assertTrue("stopAll should complete promptly without consumer grace sleep, took " + stopElapsedMs + " ms",
+                stopElapsedMs < 2_000);
+        assertTrue("producer must be closed", slow.closed.get());
+        assertEquals("no sends may slip through during stopAll", countAfterFlush, slow.sendCount.get());
+        worker.close();
+    }
+
     private static long registerProducerInstance(LocalWorker worker, String name) throws Exception {
         Method m = LocalWorker.class.getDeclaredMethod("registerProducerInstance", String.class);
         m.setAccessible(true);
@@ -163,6 +255,7 @@ public class LocalWorkerProducerRestartTest {
             return new CompletableFuture<>();
         }
 
+        @Override public void flush() {}
         @Override public void initTransactions() {}
         @Override public void beginTransaction() {}
         @Override public void commitTransaction() {}
@@ -171,18 +264,36 @@ public class LocalWorkerProducerRestartTest {
         @Override public void close() { closed.set(true); }
     }
 
-    /** Completes sends via Kafka's Callback (failing every 25th send with TimeoutException). */
+    /** Completes sends via Kafka's Callback (failing every 25th send with TimeoutException), with optional gating. */
     private static class CompletingRawProducer implements RawProducer<String, Object> {
         final CountDownLatch reachedTarget;
         final AtomicInteger sendCount = new AtomicInteger(0);
+        final AtomicInteger flushCount = new AtomicInteger(0);
+        final AtomicBoolean closed = new AtomicBoolean(false);
+        private final CountDownLatch sendEntered;
+        private final CountDownLatch releaseSend;
 
         CompletingRawProducer(int target) {
+            this(target, null, null);
+        }
+
+        CompletingRawProducer(int target, CountDownLatch sendEntered, CountDownLatch releaseSend) {
             this.reachedTarget = new CountDownLatch(target);
+            this.sendEntered = sendEntered;
+            this.releaseSend = releaseSend;
         }
 
         @Override
         public Future<RecordMetadata> send(ProducerRecord<String, Object> record, Callback callback) {
             int n = sendCount.incrementAndGet();
+            if (n == 1 && sendEntered != null && releaseSend != null) {
+                sendEntered.countDown();
+                try {
+                    releaseSend.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
             if (callback != null) {
                 if (n % 25 == 0) {
                     callback.onCompletion(null, new org.apache.kafka.common.errors.TimeoutException("synthetic"));
@@ -197,11 +308,16 @@ public class LocalWorkerProducerRestartTest {
             return CompletableFuture.completedFuture(null);
         }
 
+        @Override
+        public void flush() {
+            flushCount.incrementAndGet();
+        }
+
         @Override public void initTransactions() {}
         @Override public void beginTransaction() {}
         @Override public void commitTransaction() {}
         @Override public void abortTransaction() {}
         @Override public Map<MetricName, ? extends Metric> metrics() { return Map.of(); }
-        @Override public void close() {}
+        @Override public void close() { closed.set(true); }
     }
 }

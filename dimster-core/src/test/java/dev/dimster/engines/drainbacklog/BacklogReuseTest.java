@@ -281,7 +281,7 @@ public class BacklogReuseTest {
 
     // ─── Intactness ────────────────────────────────────────────────────
 
-    /** 1,000,000 records over two partitions: up to 500 may be appended (0.05%). */
+    /** 1,000,000 records over two partitions: up to 10,000 may be appended (1%). */
     private static ReusableBacklog backlog() {
         var b = new ReusableBacklog();
         b.topics = List.of("dimster-x-0000");
@@ -329,17 +329,19 @@ public class BacklogReuseTest {
 
     @Test
     public void records_appended_within_the_margin_are_intact() {
-        // e.g. sends still in flight when the build's producers paused
+        // e.g. late arrivals after the backlog was recorded (up to 1%)
         var intact = assertInstanceOf(BacklogReuse.Intact.class,
-                check(AT_START, Map.of(P0, 600_200L, P1, 400_300L)));
-        assertEquals(500, intact.appended());
-        assertEquals(Map.of(P0, 600_200L, P1, 400_300L), intact.endOffsets());
+                check(AT_START, Map.of(P0, 604_000L, P1, 406_000L)));
+        assertEquals(10_000, intact.appended());
+        assertEquals(Map.of(P0, 604_000L, P1, 406_000L), intact.endOffsets());
     }
 
     @Test
     public void records_appended_beyond_the_margin_are_not_intact() {
-        var integrity = check(AT_START, Map.of(P0, 600_200L, P1, 400_301L));
-        assertTrue(reason(integrity).contains("501 records were appended"));
+        var integrity = check(AT_START, Map.of(P0, 604_000L, P1, 406_001L));
+        String why = reason(integrity);
+        assertTrue(why, why.contains("10001 records were appended"));
+        assertTrue(why, why.contains("10000 allowed (1% of its 1000000 records)"));
     }
 
     @Test

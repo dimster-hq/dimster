@@ -60,6 +60,13 @@ public interface Worker extends AutoCloseable {
 
     void pauseProducers() throws IOException;
 
+    /**
+     * Flushes all buffered and in-flight sends on every producer and waits
+     * for them to be acknowledged. When producers are paused, waits first for
+     * producer loops to quiesce so no new sends race with the flush.
+     */
+    default void flushProducers() throws IOException {}
+
     void resumeProducers() throws IOException;
 
     CountersStats getCountersStats() throws IOException;

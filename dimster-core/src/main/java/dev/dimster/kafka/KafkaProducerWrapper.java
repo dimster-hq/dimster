@@ -167,6 +167,11 @@ public class KafkaProducerWrapper implements AutoCloseable, KafkaMetricsSource {
         producer.send(record, callback);
     }
 
+    /** Flushes all buffered and in-flight sends and blocks until they are acknowledged. */
+    public void flush() {
+        producer.flush();
+    }
+
     /**
      * Calls {@link RawProducer#initTransactions()} once if this producer is
      * transactional. Must be invoked before the first {@link #beginTransaction()}.

@@ -221,6 +221,11 @@ public class RemoteWorkerClient implements Worker {
     }
 
     @Override
+    public void flushProducers() throws IOException {
+        sendPost(planner.producerWorkers(), "/flush-producers", new byte[0]);
+    }
+
+    @Override
     public void resumeProducers() throws IOException {
         sendPost(planner.producerWorkers(), "/resume-producers", new byte[0]);
     }

@@ -168,12 +168,12 @@ public final class BacklogReuse {
 
     /**
      * Records appended to a backlog after it was recorded that still leave it
-     * fit to drain, as a fraction of its recorded records. Covers sends that
-     * were still in flight when the build's producers were paused, which land
+     * fit to drain, as a fraction of its recorded records. Covers any late
+     * arrivals (for example replication catching up under {@code acks=1})
      * after the backlog is recorded. Anything more means something else wrote
      * to the backlog's topics.
      */
-    static final double MAX_APPENDED_FRACTION = 0.0005;
+    static final double MAX_APPENDED_FRACTION = 0.01;
 
     /** Whether a recorded backlog can still be drained: see {@link #checkIntact}. */
     public sealed interface Integrity {}
@@ -225,10 +225,17 @@ public final class BacklogReuse {
         long allowed = (long) (backlog.records * MAX_APPENDED_FRACTION);
         if (appended > allowed) {
             return new NotIntact(appended + " records were appended since it was recorded, more than the "
-                    + allowed + " allowed (" + String.format(Locale.ROOT, "%.2f", MAX_APPENDED_FRACTION * 100)
+                    + allowed + " allowed (" + formatPercent(MAX_APPENDED_FRACTION)
                     + "% of its " + backlog.records + " records)");
         }
         return new Intact(appended, endOffsets);
+    }
+
+    private static String formatPercent(double fraction) {
+        double pct = fraction * 100.0;
+        return pct == Math.rint(pct)
+                ? String.format(Locale.ROOT, "%.0f", pct)
+                : String.format(Locale.ROOT, "%.2f", pct);
     }
 
     /** Why records are missing from the start of a backlog's partitions, or empty when none are. */

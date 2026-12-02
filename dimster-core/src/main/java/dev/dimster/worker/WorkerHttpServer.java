@@ -51,6 +51,7 @@ public class WorkerHttpServer {
     private static final ObjectWriter writer = new ObjectMapper().writerWithDefaultPrettyPrinter();
 
     private final Worker localWorker;
+    private final HttpServer server;
     private final ByteBuffer histogramSerializationBuffer = ByteBuffer.allocate(1024 * 1024);
 
     static class Arguments {
@@ -96,9 +97,14 @@ public class WorkerHttpServer {
     }
 
     public WorkerHttpServer(int port) throws IOException {
-        this.localWorker = new LocalWorker();
+        this(port, new LocalWorker());
+    }
 
-        HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
+    /** Package-private constructor for unit tests injecting a fake {@link Worker} on an ephemeral port. */
+    WorkerHttpServer(int port, Worker localWorker) throws IOException {
+        this.localWorker = localWorker;
+
+        this.server = HttpServer.create(new InetSocketAddress(port), 0);
         // server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
         server.setExecutor(Executors.newCachedThreadPool());
 
@@ -107,6 +113,7 @@ public class WorkerHttpServer {
         server.createContext("/probe-producers", this::handleProbeProducers);
         server.createContext("/create-consumers", this::handleCreateConsumers);
         server.createContext("/pause-producers", this::handlePauseProducers);
+        server.createContext("/flush-producers", this::handleFlushProducers);
         server.createContext("/resume-producers", this::handleResumeProducers);
 
         server.createContext("/start-load", this::handleStartLoad);
@@ -146,7 +153,15 @@ public class WorkerHttpServer {
         server.createContext("/restart-consumers", this::handleRestartConsumers);
 
         server.start();
-        log.info("Worker HTTP server started on port {}", port);
+        log.info("Worker HTTP server started on port {}", server.getAddress().getPort());
+    }
+
+    int port() {
+        return server.getAddress().getPort();
+    }
+
+    void stop() {
+        server.stop(0);
     }
 
     private void handleSetKafkaConfig(HttpExchange exchange) throws IOException {
@@ -181,6 +196,10 @@ public class WorkerHttpServer {
 
     private void handlePauseProducers(HttpExchange exchange) throws IOException {
         handle(exchange, () -> localWorker.pauseProducers());
+    }
+
+    private void handleFlushProducers(HttpExchange exchange) throws IOException {
+        handle(exchange, () -> localWorker.flushProducers());
     }
 
     private void handleResumeProducers(HttpExchange exchange) throws IOException {

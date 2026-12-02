@@ -84,6 +84,9 @@ import dev.dimster.utils.distributor.KeyFieldDistributor;
 
 public class LocalWorker implements Worker {
 
+    private static final long SEND_STOPPED = Long.MIN_VALUE;
+    private static final long SEND_PAUSED = Long.MIN_VALUE + 1;
+
     private KafkaConfig kafkaConfig = null;
 
     private List<KafkaProducerWrapper> producers = new ArrayList<>();
@@ -145,10 +148,13 @@ public class LocalWorker implements Worker {
     // modify thread. Restart/remove waits on these tasks before closing the
     // wrappers so a rate-limited producer cannot wake up and send after close().
     private final ConcurrentHashMap<String, Future<?>> producerTasks = new ConcurrentHashMap<>();
-    // The thread map lets removeProducers wake a task that is parked in the
-    // rate limiter. Generations prevent a late failure from an old task from
-    // being reported against the replacement producer with the same name.
+    // Lets removeProducers, pauseProducers and stopAll wake parked producer tasks.
+    // Generations prevent a late failure from an old task from being reported
+    // against the replacement producer with the same name.
     private final ConcurrentHashMap<String, Thread> producerThreads = new ConcurrentHashMap<>();
+    // Producer tasks currently parked in the paused loop; checked by
+    // flushProducers() so flushes never race with an in-progress sendAsync().
+    private final Set<String> pausedProducers = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<String, Long> activeProducerGenerations = new ConcurrentHashMap<>();
     private final AtomicLong producerGenerationCounter = new AtomicLong(0);
     // Per-startLoad producer-id counter. Each runProducer task gets a unique
@@ -421,6 +427,7 @@ public class LocalWorker implements Worker {
         this.producerStopFlags.clear();
         this.producerTasks.clear();
         this.producerThreads.clear();
+        this.pausedProducers.clear();
 
         for (KafkaProducerWrapper producer : producers) {
             int producerId = producerIdCounter.getAndIncrement();
@@ -506,13 +513,24 @@ public class LocalWorker implements Worker {
             while (!testCompleted && !stopped.get()) {
                 if (producersPaused) {
                     // Don't leave a half-open transaction parked indefinitely:
-                    // close it out (commit or abort) before sleeping.
+                    // close it out (commit or abort) before marking this task
+                    // paused so flushProducers() sees a quiescent producer.
                     if (transactional && inTxn) {
                         finishTransaction(producer);
                         inTxn = false;
                         sentInTxn = 0;
                     }
-                    try { Thread.sleep(100); } catch (InterruptedException e) { return; }
+                    pausedProducers.add(producerName);
+                    try {
+                        while (producersPaused && !testCompleted && !stopped.get()) {
+                            if (Thread.currentThread().isInterrupted()) {
+                                return;
+                            }
+                            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(100));
+                        }
+                    } finally {
+                        pausedProducers.remove(producerName);
+                    }
                     continue;
                 }
 
@@ -532,8 +550,11 @@ public class LocalWorker implements Worker {
                 final long intendedSendTime = schedule != null ? schedule.acquire() : rateLimiter.acquire();
 
                 final long sendTime = awaitSendTimeOrProducerStopped(intendedSendTime, stopped);
-                if (sendTime == Long.MIN_VALUE) {
+                if (sendTime == SEND_STOPPED) {
                     break;
+                }
+                if (sendTime == SEND_PAUSED) {
+                    continue;
                 }
 
                 // Record publish delay before sendAsync(), else a period of unavailability
@@ -653,19 +674,27 @@ public class LocalWorker implements Worker {
 
     /**
      * Sleep until the shared rate limiter's next send time, returning the
-     * {@code System.nanoTime()} observed on exit (saving a redundant clock read)
-     * or {@link Long#MIN_VALUE} if the producer was stopped.
+     * {@code System.nanoTime()} observed on exit (saving a redundant clock read),
+     * {@link #SEND_STOPPED} if the producer was stopped, or {@link #SEND_PAUSED}
+     * if producers were paused. Callers unpark producer threads after flipping
+     * those flags so parked tasks leave promptly instead of waking later to send.
      */
     private long awaitSendTimeOrProducerStopped(long intendedTime, AtomicBoolean stopped) {
         long now;
         long sleepNs;
         while ((sleepNs = intendedTime - (now = System.nanoTime())) > 0) {
             if (testCompleted || stopped.get()) {
-                return Long.MIN_VALUE;
+                return SEND_STOPPED;
+            }
+            if (producersPaused) {
+                return SEND_PAUSED;
             }
             LockSupport.parkNanos(sleepNs);
         }
-        return (testCompleted || stopped.get()) ? Long.MIN_VALUE : now;
+        if (testCompleted || stopped.get()) {
+            return SEND_STOPPED;
+        }
+        return producersPaused ? SEND_PAUSED : now;
     }
 
     private AtomicBoolean stopFlagFor(String producerName) {
@@ -828,13 +857,81 @@ public class LocalWorker implements Worker {
     @Override
     public void pauseProducers() throws IOException {
         producersPaused = true;
+        unparkAllProducers();
         log.info("Pausing producers");
+    }
+
+    @Override
+    public void flushProducers() throws IOException {
+        if (producersPaused) {
+            waitForProducersPaused();
+        }
+        List<KafkaProducerWrapper> producerSnapshot;
+        synchronized (this) {
+            producerSnapshot = List.copyOf(producers);
+        }
+        flushInParallel(producerSnapshot);
     }
 
     @Override
     public void resumeProducers() throws IOException {
         producersPaused = false;
+        unparkAllProducers();
         log.info("Resuming producers");
+    }
+
+    private void unparkAllProducers() {
+        for (Thread thread : producerThreads.values()) {
+            LockSupport.unpark(thread);
+        }
+    }
+
+    /**
+     * Waits for every active producer task to park in its paused loop (or exit)
+     * before flushing, so no thread can submit new sends during or after the flush.
+     */
+    private void waitForProducersPaused() {
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (producersPaused && !testCompleted) {
+            boolean allQuiescent = true;
+            for (var entry : producerTasks.entrySet()) {
+                if (!entry.getValue().isDone() && !pausedProducers.contains(entry.getKey())) {
+                    allQuiescent = false;
+                    break;
+                }
+            }
+            if (allQuiescent) {
+                return;
+            }
+            if (System.nanoTime() >= deadlineNanos) {
+                log.warn("Timed out waiting for all producer tasks to pause before flush");
+                return;
+            }
+            unparkAllProducers();
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+        }
+    }
+
+    private void flushInParallel(List<KafkaProducerWrapper> toFlush) {
+        if (toFlush.isEmpty()) return;
+
+        log.info("Flushing {} producers in parallel", toFlush.size());
+        var semaphore = new Semaphore(50);
+        var futures = toFlush.stream().map(p -> CompletableFuture.runAsync(() -> {
+            try {
+                semaphore.acquire();
+                try {
+                    p.flush();
+                } finally {
+                    semaphore.release();
+                }
+            } catch (Exception e) {
+                log.warn("Error flushing producer {}: {}", p.clientName(), e.toString());
+            }
+        }, executor)).toArray(CompletableFuture[]::new);
+
+        CompletableFuture.allOf(futures).join();
+        log.info("Flushed {} producers", toFlush.size());
     }
 
     @Override
@@ -853,8 +950,11 @@ public class LocalWorker implements Worker {
         stats.resetAll();
         metricsEndpoint.reset();
         metricsEndpoint.setKafkaMetricsSources(null);
-        producersPaused = false;
+        // Set testCompleted before clearing producersPaused so a waking paused
+        // producer thread cannot slip through another send iteration.
         testCompleted = true;
+        producersPaused = false;
+        unparkAllProducers();
 
         // Wait for recreation thread to finish so no orphan consumers are created after snapshot
         if (recreationThread != null) {
@@ -874,14 +974,25 @@ public class LocalWorker implements Worker {
         }
 
         // Snapshot current lists and launch async close
-        var producerSnapshot = List.copyOf(producers);
-        var consumerSnapshot = List.copyOf(consumers);
-        var probeProducerSnapshot = List.copyOf(probeProducersList);
+        List<KafkaProducerWrapper> producerSnapshot;
+        List<AutoCloseable> consumerSnapshot;
+        List<RawProducer<String, byte[]>> probeProducerSnapshot;
+        RawConsumer<String, byte[]> probeConsumerSnapshot;
+        synchronized (this) {
+            producerSnapshot = List.copyOf(producers);
+            consumerSnapshot = List.copyOf(consumers);
+            probeProducerSnapshot = List.copyOf(probeProducersList);
+            probeConsumerSnapshot = probeConsumer;
+        }
+        List<String> producerTaskNames = List.copyOf(producerTasks.keySet());
 
         // Thread.ofVirtual().name("stop-all").start(() -> {
         Thread.ofPlatform().name("stop-all").start(() -> {
             try {
-                Thread.sleep(1000); // grace period for poll loops to exit
+                waitForProducerTasksToStop(producerTaskNames);
+                if (!consumerSnapshot.isEmpty() || !probeProducerSnapshot.isEmpty() || probeConsumerSnapshot != null) {
+                    Thread.sleep(1000); // grace period for poll loops to exit
+                }
 
                 closeInParallel("producers", producerSnapshot);
                 closeInParallel("consumers", consumerSnapshot);
@@ -889,20 +1000,24 @@ public class LocalWorker implements Worker {
             } catch (Exception e) {
                 log.error("Error during parallel close", e);
             } finally {
-                producers.clear();
+                synchronized (LocalWorker.this) {
+                    producers.clear();
+                    consumers.clear();
+                    probeProducersList.clear();
+                    probeConsumer = null;
+                    consumerSet = null;
+                    consumerCallback = null;
+                }
                 producerTasks.clear();
                 producerThreads.clear();
+                pausedProducers.clear();
                 activeProducerGenerations.clear();
-                consumers.clear();
-                probeProducersList.clear();
-                probeConsumer = null;
                 producerFailures.clear();
+                producerStopFlags.clear();
                 producerSequences.clear();
                 correctnessEnabled = false;
                 correctnessConfig = null;
                 correctnessTracker = null;
-                consumerSet = null;
-                consumerCallback = null;
                 availabilityEnabled = false;
                 availabilityRecorder = null;
                 availabilityConfig = null;
@@ -1148,6 +1263,7 @@ public class LocalWorker implements Worker {
         closeInParallel("producers", wrapped);
         producerTasks.keySet().removeAll(producerNames);
         producerThreads.keySet().removeAll(producerNames);
+        pausedProducers.removeAll(producerNames);
         activeProducerGenerations.keySet().removeAll(producerNames);
         producerFailures.keySet().removeAll(producerNames);
         // Clean up producerStopFlags for ALL requested names (including any name whose

@@ -19,12 +19,14 @@ import dev.dimster.worker.commands.PeriodStats;
 import dev.dimster.worker.commands.ProducerWorkAssignment;
 import dev.dimster.hooks.HookPoint;
 
+import org.apache.kafka.common.TopicPartition;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 /**
@@ -65,9 +67,9 @@ public class DrainBacklogEngine extends BaseEngine {
      * consumed message.
      */
     private static final long PRE_DRAIN_PAUSE_MS = 10_000;
-    /** How often, and how many times at most, to check that paused producers stopped sending. */
-    private static final long SEND_SETTLE_CHECK_MS = 1_000;
-    private static final int SEND_SETTLE_MAX_CHECKS = 30;
+    /** How often, and how many times at most, to check that topic end offsets stopped advancing. */
+    private static final long OFFSET_SETTLE_CHECK_MS = 1_000;
+    private static final int OFFSET_SETTLE_MAX_CHECKS = 30;
 
     private final DrainBacklogWorkload workload;
     private final BaseWorkload base;
@@ -282,7 +284,12 @@ public class DrainBacklogEngine extends BaseEngine {
                 log.info("----- Draining backlog (producer rate: {} msg/s) -----", dbc.backlogProducerRate);
             }
         } else {
-            if (reused == null) worker.pauseProducers();
+            if (reused == null) {
+                worker.pauseProducers();
+                worker.flushProducers();
+                backlogMessages = Math.max(0, point.consumerGroupsPerTopic() * worker.getCountersStats().messagesSent());
+                backlogSizeBytes = backlogMessages * point.messageSize();
+            }
             log.info(warmUp ? "----- WARM-UP DRAIN START -----" : "----- Draining backlog (producers paused) -----");
         }
 
@@ -610,13 +617,8 @@ public class DrainBacklogEngine extends BaseEngine {
         var build = new DrainBacklogResult.DrainData();
         buildBacklog(point, dbc, dbc.buildRate > 0 ? dbc.buildRate : point.producerRate(),
                 new TestResult.PerformanceResults(), build);
-        worker.pauseProducers();
-        awaitSendsSettled();
-        backlog = recordBacklog(identity, index, point.label(), prepared.backlogTopics());
-        backlog.builtForWarmUp = forWarmUp;
-        backlog.buildDurationMs = build.buildDurationMs;
-        // Producers are no longer needed: the test point drains with fresh clients.
-        releaseTestPointResources(Set.copyOf(backlog.topics));
+        backlog = finishBuildAndRecordBacklog(identity, index, point.label(), prepared.backlogTopics(),
+                point.kafkaConfig().transactionsEnabled(), forWarmUp, build.buildDurationMs);
     }
 
     /**
@@ -659,18 +661,59 @@ public class DrainBacklogEngine extends BaseEngine {
     }
 
     /**
-     * Waits for paused producers' in-flight sends to finish, so the sent count
-     * (the backlog's record count) is final.
+     * Finishes a reusable backlog build: pauses and flushes every producer so
+     * buffered and in-flight batches are acknowledged, closes the build
+     * producers so no client can append afterwards, waits for broker-side end
+     * offsets to stop advancing, and records the backlog for reuse.
      */
-    private void awaitSendsSettled() throws IOException {
-        long sent = worker.getCountersStats().messagesSent();
-        for (int i = 0; i < SEND_SETTLE_MAX_CHECKS; i++) {
-            Sleeper.sleepOrStop(stopRequested, SEND_SETTLE_CHECK_MS, true);
-            long now = worker.getCountersStats().messagesSent();
-            if (now == sent) return;
-            sent = now;
+    private ReusableBacklog finishBuildAndRecordBacklog(String identity, int index, String label,
+                                                        List<String> topics, boolean transactional,
+                                                        boolean forWarmUp, long buildDurationMs) throws IOException {
+        return finishBuildAndRecordBacklog(identity, index, label, topics, transactional, forWarmUp, buildDurationMs,
+                () -> cluster.endOffsets(topics), OFFSET_SETTLE_CHECK_MS);
+    }
+
+    ReusableBacklog finishBuildAndRecordBacklog(String identity, int index, String label,
+                                                List<String> topics, boolean transactional,
+                                                boolean forWarmUp, long buildDurationMs,
+                                                Supplier<Map<TopicPartition, Long>> endOffsetsSupplier,
+                                                long settleCheckMs) throws IOException {
+        worker.pauseProducers();
+        worker.flushProducers();
+        long recordsSent = worker.getCountersStats().messagesSent();
+        // Producers are no longer needed: close them before reading end offsets
+        // so no client can flush buffered batches or append after recording.
+        log.info("Stopping build producers");
+        worker.stopAll();
+        if (!stopRequested.get()) {
+            worker.awaitStopComplete(java.time.Duration.ofMinutes(5));
         }
-        log.warn("    Producers were still sending {}s after being paused", SEND_SETTLE_MAX_CHECKS * SEND_SETTLE_CHECK_MS / 1000);
+        Map<TopicPartition, Long> endOffsets = awaitOffsetsSettled(endOffsetsSupplier, settleCheckMs);
+        ReusableBacklog recorded = recordBacklog(identity, index, label, topics, transactional, endOffsets, recordsSent);
+        recorded.builtForWarmUp = forWarmUp;
+        recorded.buildDurationMs = buildDurationMs;
+        return recorded;
+    }
+
+    /**
+     * Waits for the backlog topics' broker-side end offsets to stop advancing
+     * after producers have been flushed and closed (e.g. while followers catch
+     * up under {@code acks=1} or late writes land under {@code acks=0}).
+     */
+    private Map<TopicPartition, Long> awaitOffsetsSettled(Supplier<Map<TopicPartition, Long>> endOffsetsSupplier,
+                                                          long checkIntervalMs) {
+        Map<TopicPartition, Long> offsets = endOffsetsSupplier.get();
+        for (int i = 0; i < OFFSET_SETTLE_MAX_CHECKS; i++) {
+            Sleeper.sleepOrStop(stopRequested, checkIntervalMs, true);
+            Map<TopicPartition, Long> now = endOffsetsSupplier.get();
+            if (now.equals(offsets)) {
+                return now;
+            }
+            offsets = now;
+        }
+        log.warn("    Topic end offsets were still advancing {}s after producers stopped",
+                OFFSET_SETTLE_MAX_CHECKS * checkIntervalMs / 1000);
+        return offsets;
     }
 
     /** A backlog's origin, for log lines. */
@@ -763,8 +806,8 @@ public class DrainBacklogEngine extends BaseEngine {
             }
             case BacklogReuse.Intact intact -> {
                 if (intact.appended() > 0) {
-                    // Likely sends still in flight when the build's producers
-                    // paused. Drain what is there, so the counts stay exact.
+                    // Late arrivals after recording (within the allowed margin).
+                    // Drain what is there, so the counts stay exact.
                     log.warn("    {} records were appended to the backlog {} since it was recorded"
                                     + " (within the allowed margin): draining {} records",
                             intact.appended(), describe(backlog), backlog.records + intact.appended());
@@ -778,13 +821,22 @@ public class DrainBacklogEngine extends BaseEngine {
     }
 
     /** Captures a just-built backlog so following test points can drain it again. */
-    private ReusableBacklog recordBacklog(String identity, int index, String label, List<String> topics)
-            throws IOException {
-        var b = ReusableBacklog.of(identity, index, label, topics, cluster.endOffsets(topics));
-        b.records = worker.getCountersStats().messagesSent();
+    private ReusableBacklog recordBacklog(String identity, int index, String label, List<String> topics,
+                                          boolean transactional, Map<TopicPartition, Long> endOffsets,
+                                          long recordsSent) {
+        var b = ReusableBacklog.of(identity, index, label, topics, endOffsets);
         long offsetTotal = b.endOffsets.values().stream().mapToLong(Long::longValue).sum();
-        // Equal unless producers are transactional (commit markers take offsets).
-        log.info("    Backlog kept for reuse: {} records sent, end offsets total {}", b.records, offsetTotal);
+        if (transactional) {
+            // Transaction commit markers occupy offsets, so end offsets overstate
+            // the records consumers will read; keep the producer ack count instead.
+            b.records = recordsSent;
+            log.info("    Backlog kept for reuse: {} records acked by transactional producers (end offsets total {})",
+                    recordsSent, offsetTotal);
+        } else {
+            b.records = offsetTotal;
+            log.info("    Backlog kept for reuse: {} records in topics ({} records acked by producers)",
+                    offsetTotal, recordsSent);
+        }
         return b;
     }
 

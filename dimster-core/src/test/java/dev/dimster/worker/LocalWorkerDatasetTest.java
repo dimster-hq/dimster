@@ -194,6 +194,7 @@ public class LocalWorkerDatasetTest {
             return new CompletableFuture<>();
         }
 
+        @Override public void flush() {}
         @Override public void initTransactions() {}
         @Override public void beginTransaction() {}
         @Override public void commitTransaction() {}
