@@ -41,6 +41,8 @@ producerConfig:
 
 Property keys that contain dots (the Kafka convention) are valid YAML keys without quoting. Values that look like numbers, booleans, or strings are all accepted -- they are converted to strings via `Object.toString()` before being handed to Kafka.
 
+A value of `null` (or `~`) omits the property so it is not passed to Kafka, and unsets any value inherited from a `-k` file or `baseWorkload.kafkaConfig`. Literal strings like `none` (used by `compression.type`) and `""` (empty string) are kept as-is and passed to Kafka.
+
 A value can also be a YAML list, which expresses a per-test-point dimension when used inside a scenario override (see [Per-scenario Kafka config overrides](#per-scenario-kafka-config-overrides) below).
 
 ---
@@ -177,7 +179,7 @@ This means you do not need to set `bootstrap.servers` in your Kafka config files
 When a workload embeds a `kafkaConfig` in its `baseWorkload` and a standalone config is also passed via `-k`, they are merged at the property (key) level:
 
 - `name` and `replicationFactor` from the embedded config override the file-based values when set.
-- For each map field (`topicConfig`, `commonConfig`, `producerConfig`, `classicConsumerConfig`, `shareConsumerConfig`), the maps are merged: keys present in both take the embedded value; keys only in the file-based map are preserved.
+- For each map field (`topicConfig`, `commonConfig`, `producerConfig`, `classicConsumerConfig`, `shareConsumerConfig`), the maps are merged: keys present in both take the embedded value; keys only in the file-based map are preserved; a key set to `null` (or `~`) removes an inherited key.
 
 This allows workloads to override individual properties while inheriting everything else from the base configuration.
 
@@ -326,6 +328,20 @@ scenarios:
 ```
 
 The scenario expander resolves each test point by picking the value at the matching index from every list-valued property. Scalar values inside the same map are reused on every test point. All list-valued properties across all maps in the scenario must share the same length.
+
+Use YAML `null` (or `~`) in a list to omit a property for specific test points — for example, when a config only applies when another option is selected:
+
+```yaml
+scenarios:
+  - name: compression-sweep
+    label: ["none", "zstd-1", "zstd-6"]
+    kafkaConfig:
+      producerConfig:
+        compression.type: [none, zstd, zstd]
+        compression.zstd.level: [null, 1, 6]
+```
+
+At index 0, `compression.zstd.level` is omitted from the resolved configs rather than passed to Kafka. Use a scalar `null` (e.g. `compression.zstd.level: null`) to unset a property inherited from `baseWorkload.kafkaConfig` or `-k` for every test point in the scenario.
 
 ### Compression comparison
 

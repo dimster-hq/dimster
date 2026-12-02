@@ -14,6 +14,16 @@ import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 
+/**
+ * Kafka topic and client configuration for a benchmark workload or test point.
+ *
+ * <p>Deserialized from standalone {@code -k} YAML files, {@code baseWorkload.kafkaConfig},
+ * and {@code scenarios[].kafkaConfig}, then layered via {@link #merge}. Scenario overrides
+ * may hold list values to express per-test-point dimensions, which
+ * {@link dev.dimster.ScenarioExpander} validates with {@link #validateDimensions} and
+ * collapses with {@link #resolveAtIndex}. A {@code null} property value (scalar or list
+ * element) means the key is unset/omitted for that layer or test point.
+ */
 public class KafkaConfig {
 
     /**
@@ -117,7 +127,7 @@ public class KafkaConfig {
                                                      Map<String, Object> userConsumerConfig) {
         if (!transactionsEnabled()) return;
         boolean userSetIsolation = userConsumerConfig != null
-                && userConsumerConfig.containsKey(ConsumerConfig.ISOLATION_LEVEL_CONFIG);
+                && userConsumerConfig.get(ConsumerConfig.ISOLATION_LEVEL_CONFIG) != null;
         if (!userSetIsolation) {
             props.put(ConsumerConfig.ISOLATION_LEVEL_CONFIG, "read_committed");
         }
@@ -133,41 +143,79 @@ public class KafkaConfig {
     public Map<String, String> topicProperties() {
         var props = new HashMap<String, String>();
         if (topicConfig != null) {
-            topicConfig.forEach((k, v) -> props.put(k, v.toString()));
+            topicConfig.forEach((k, v) -> {
+                if (v != null) {
+                    props.put(k, v.toString());
+                }
+            });
         }
         return props;
     }
 
     private static void putAll(Properties props, Map<String, Object> map) {
         if (map != null) {
-            map.forEach((k, v) -> props.put(k, v.toString()));
+            map.forEach((k, v) -> {
+                if (v != null) {
+                    props.put(k, v.toString());
+                }
+            });
         }
     }
 
     /**
      * Merge two KafkaConfigs at the property level. Override keys take precedence;
-     * base keys not present in override are preserved. Returns a new instance.
+     * base keys not present in override are preserved, and a scalar {@code null}
+     * value in override unsets (removes) the key. Returns a new instance, or
+     * {@code null} when both inputs are {@code null}.
      */
     public static KafkaConfig merge(KafkaConfig base, KafkaConfig override) {
-        if (base == null) return override;
-        if (override == null) return base;
+        if (base == null && override == null) return null;
 
         var merged = new KafkaConfig();
-        merged.name = (override.name != null) ? override.name : base.name;
-        merged.replicationFactor = (override.replicationFactor > 0) ? override.replicationFactor : base.replicationFactor;
-        merged.topicConfig = mergeMaps(base.topicConfig, override.topicConfig);
-        merged.commonConfig = mergeMaps(base.commonConfig, override.commonConfig);
-        merged.producerConfig = mergeMaps(base.producerConfig, override.producerConfig);
-        merged.classicConsumerConfig = mergeMaps(base.classicConsumerConfig, override.classicConsumerConfig);
-        merged.shareConsumerConfig = mergeMaps(base.shareConsumerConfig, override.shareConsumerConfig);
+        merged.name = (override != null && override.name != null)
+                ? override.name
+                : (base != null ? base.name : null);
+        merged.replicationFactor = (override != null && override.replicationFactor > 0)
+                ? override.replicationFactor
+                : (base != null ? base.replicationFactor : 0);
+        merged.topicConfig = mergeMaps(
+                base != null ? base.topicConfig : null,
+                override != null ? override.topicConfig : null);
+        merged.commonConfig = mergeMaps(
+                base != null ? base.commonConfig : null,
+                override != null ? override.commonConfig : null);
+        merged.producerConfig = mergeMaps(
+                base != null ? base.producerConfig : null,
+                override != null ? override.producerConfig : null);
+        merged.classicConsumerConfig = mergeMaps(
+                base != null ? base.classicConsumerConfig : null,
+                override != null ? override.classicConsumerConfig : null);
+        merged.shareConsumerConfig = mergeMaps(
+                base != null ? base.shareConsumerConfig : null,
+                override != null ? override.shareConsumerConfig : null);
         return merged;
     }
 
     private static Map<String, Object> mergeMaps(Map<String, Object> base, Map<String, Object> override) {
-        if (base == null || base.isEmpty()) return override;
-        if (override == null || override.isEmpty()) return base;
-        var merged = new LinkedHashMap<>(base);
-        merged.putAll(override);
+        if (base == null && override == null) return null;
+        var merged = new LinkedHashMap<String, Object>();
+        if (base != null) {
+            base.forEach((k, v) -> {
+                if (v != null) {
+                    merged.put(k, v);
+                }
+            });
+        }
+        if (override != null) {
+            override.forEach((k, v) -> {
+                if (v == null) {
+                    // Explicit YAML null unsets an inherited property.
+                    merged.remove(k);
+                } else {
+                    merged.put(k, v);
+                }
+            });
+        }
         return merged;
     }
 
@@ -223,10 +271,12 @@ public class KafkaConfig {
         var resolved = new LinkedHashMap<String, Object>();
         for (var entry : map.entrySet()) {
             Object val = entry.getValue();
-            if (val instanceof List<?> list) {
-                resolved.put(entry.getKey(), list.size() == 1 ? list.getFirst() : list.get(index));
-            } else {
-                resolved.put(entry.getKey(), val);
+            Object resolvedVal = (val instanceof List<?> list)
+                    ? (list.size() == 1 ? list.getFirst() : list.get(index))
+                    : val;
+            // Null omits the property for this test point rather than passing null to Kafka.
+            if (resolvedVal != null) {
+                resolved.put(entry.getKey(), resolvedVal);
             }
         }
         return resolved;

@@ -1,7 +1,9 @@
 package dev.dimster.kafka;
 
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.producer.ProducerConfig;
@@ -9,6 +11,7 @@ import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -147,5 +150,132 @@ public class KafkaConfigTest {
         cfg.producerConfig.put(KafkaConfig.DIMSTER_TRANSACTIONS_ENABLED, "true");
         assertTrue("string \"true\" parses as enabled",
                 cfg.transactionsEnabled());
+    }
+
+    @Test
+    public void nullElementInSweepOmitsPropertyAtThatIndex() {
+        var cfg = new KafkaConfig();
+        cfg.topicConfig = new LinkedHashMap<>();
+        cfg.topicConfig.put("min.insync.replicas", 2);
+        cfg.topicConfig.put("cleanup.policy", Arrays.asList("delete", "compact", "compact"));
+        cfg.topicConfig.put("min.compaction.lag.ms", Arrays.asList(null, 10000, 60000));
+
+        cfg.producerConfig = new LinkedHashMap<>();
+        cfg.producerConfig.put("compression.type", Arrays.asList("none", "zstd", "zstd"));
+        cfg.producerConfig.put("compression.zstd.level", Arrays.asList(null, 1, 6));
+
+        cfg.commonConfig = new LinkedHashMap<>();
+        cfg.commonConfig.put("client.rack", Arrays.asList(null, "az1", "az2"));
+
+        cfg.classicConsumerConfig = new LinkedHashMap<>();
+        cfg.classicConsumerConfig.put("group.remote.assignor", Arrays.asList(null, "", "uniform"));
+
+        cfg.shareConsumerConfig = new LinkedHashMap<>();
+        cfg.shareConsumerConfig.put("share.acquire.mode", Arrays.asList(null, "batch_optimized", "record_limit"));
+
+        assertEquals(3, cfg.dimensionSize());
+        cfg.validateDimensions("sweep", 3);
+
+        KafkaConfig p0 = cfg.resolveAtIndex(0);
+        assertEquals(Map.of("min.insync.replicas", 2, "cleanup.policy", "delete"), p0.topicConfig);
+        assertFalse(p0.topicConfig.containsKey("min.compaction.lag.ms"));
+        assertEquals(Map.of("min.insync.replicas", "2", "cleanup.policy", "delete"), p0.topicProperties());
+        assertEquals(Map.of("compression.type", "none"), p0.producerConfig);
+        assertNull(p0.producerProperties().getProperty("compression.zstd.level"));
+        assertEquals("none", p0.producerProperties().getProperty("compression.type"));
+        assertFalse(p0.commonConfig.containsKey("client.rack"));
+        assertFalse(p0.classicConsumerConfig.containsKey("group.remote.assignor"));
+        assertFalse(p0.shareConsumerConfig.containsKey("share.acquire.mode"));
+
+        KafkaConfig p1 = cfg.resolveAtIndex(1);
+        assertEquals("10000", p1.topicProperties().get("min.compaction.lag.ms"));
+        assertEquals("1", p1.producerProperties().getProperty("compression.zstd.level"));
+        assertEquals("az1", p1.commonProperties().getProperty("client.rack"));
+        assertEquals("", p1.classicConsumerProperties().getProperty("group.remote.assignor"));
+        assertEquals("batch_optimized", p1.shareConsumerProperties().getProperty("share.acquire.mode"));
+
+        KafkaConfig p2 = cfg.resolveAtIndex(2);
+        assertEquals("60000", p2.topicProperties().get("min.compaction.lag.ms"));
+        assertEquals("6", p2.producerProperties().getProperty("compression.zstd.level"));
+        assertEquals("zstd", p2.producerProperties().getProperty("compression.type"));
+        assertEquals("uniform", p2.classicConsumerProperties().getProperty("group.remote.assignor"));
+    }
+
+    @Test
+    public void singletonNullListOmitsProperty() {
+        var cfg = new KafkaConfig();
+        cfg.topicConfig = new LinkedHashMap<>();
+        cfg.topicConfig.put("min.insync.replicas", 2);
+        cfg.topicConfig.put("min.compaction.lag.ms", Arrays.asList((Object) null));
+
+        assertEquals(1, cfg.dimensionSize());
+        KafkaConfig resolved = cfg.resolveAtIndex(0);
+        assertEquals(Map.of("min.insync.replicas", 2), resolved.topicConfig);
+        assertFalse(resolved.topicConfig.containsKey("min.compaction.lag.ms"));
+    }
+
+    @Test
+    public void mergeScalarNullUnsetsInheritedPropertyWithoutMutatingInputs() {
+        var base = new KafkaConfig();
+        base.name = "base";
+        base.replicationFactor = 3;
+        base.topicConfig = new LinkedHashMap<>();
+        base.topicConfig.put("min.insync.replicas", 2);
+        base.topicConfig.put("cleanup.policy", "compact");
+        base.topicConfig.put("min.compaction.lag.ms", 60000);
+
+        var override = new KafkaConfig();
+        override.topicConfig = new LinkedHashMap<>();
+        override.topicConfig.put("cleanup.policy", "delete");
+        override.topicConfig.put("min.compaction.lag.ms", null);
+
+        KafkaConfig merged = KafkaConfig.merge(base, override);
+        assertNotNull(merged);
+        assertEquals(Map.of("min.insync.replicas", 2, "cleanup.policy", "delete"), merged.topicConfig);
+        assertFalse(merged.topicConfig.containsKey("min.compaction.lag.ms"));
+        // Base and override maps remain unmodified.
+        assertEquals(60000, base.topicConfig.get("min.compaction.lag.ms"));
+        assertTrue(override.topicConfig.containsKey("min.compaction.lag.ms"));
+
+        // Single-sided merge also strips scalar nulls and keeps absent maps null.
+        KafkaConfig baseOnly = KafkaConfig.merge(override, null);
+        assertEquals(Map.of("cleanup.policy", "delete"), baseOnly.topicConfig);
+        assertNull(baseOnly.producerConfig);
+
+        KafkaConfig overrideOnly = KafkaConfig.merge(null, override);
+        assertEquals(Map.of("cleanup.policy", "delete"), overrideOnly.topicConfig);
+        assertNull(overrideOnly.producerConfig);
+
+        assertNull(KafkaConfig.merge(null, null));
+    }
+
+    @Test
+    public void propertiesSkipNullValuesDirectlyAndKeepTransactionalConsumerDefault() {
+        var cfg = new KafkaConfig();
+        cfg.topicConfig = new LinkedHashMap<>();
+        cfg.topicConfig.put("min.insync.replicas", 2);
+        cfg.topicConfig.put("min.compaction.lag.ms", null);
+
+        cfg.commonConfig = new LinkedHashMap<>();
+        cfg.commonConfig.put("bootstrap.servers", "kafka:9092");
+        cfg.commonConfig.put("client.rack", null);
+
+        cfg.producerConfig = new LinkedHashMap<>();
+        cfg.producerConfig.put(KafkaConfig.DIMSTER_TRANSACTIONS_ENABLED, true);
+        cfg.producerConfig.put("compression.zstd.level", null);
+
+        cfg.classicConsumerConfig = new LinkedHashMap<>();
+        cfg.classicConsumerConfig.put(ConsumerConfig.ISOLATION_LEVEL_CONFIG, null);
+
+        cfg.shareConsumerConfig = new LinkedHashMap<>();
+        cfg.shareConsumerConfig.put(ConsumerConfig.ISOLATION_LEVEL_CONFIG, null);
+
+        assertEquals(Map.of("min.insync.replicas", "2"), cfg.topicProperties());
+        assertNull(cfg.commonProperties().getProperty("client.rack"));
+        assertNull(cfg.producerProperties().getProperty("compression.zstd.level"));
+        assertEquals("read_committed",
+                cfg.classicConsumerProperties().getProperty(ConsumerConfig.ISOLATION_LEVEL_CONFIG));
+        assertEquals("read_committed",
+                cfg.shareConsumerProperties().getProperty(ConsumerConfig.ISOLATION_LEVEL_CONFIG));
     }
 }

@@ -138,6 +138,25 @@ public class BacklogReuseTest {
     }
 
     @Test
+    public void omitting_a_config_key_with_null_matches_never_setting_it() throws Exception {
+        var neverSet = points("""
+                scenarios:
+                  - name: plain
+                """);
+        var omittedViaNull = points("""
+                scenarios:
+                  - name: sweep
+                    kafkaConfig:
+                      topicConfig:
+                        min.compaction.lag.ms: [null, 60000]
+                      producerConfig:
+                        compression.zstd.level: [null, 6]
+                """);
+        assertEquals(BacklogReuse.identity(neverSet.get(0)), BacklogReuse.identity(omittedViaNull.get(0)));
+        assertNotEquals(BacklogReuse.identity(omittedViaNull.get(0)), BacklogReuse.identity(omittedViaNull.get(1)));
+    }
+
+    @Test
     public void identity_ignores_how_clients_reach_the_cluster() throws Exception {
         var plain = points("scenarios:\n  - name: s\n");
         var tls = points("""
