@@ -1266,21 +1266,87 @@ data:
         read = int(float(series[0]['value'][1]))
         return read if read >= 0 else None
 
+    # Devices whose counters are reported per drain: whole disks, plus
+    # device-mapper devices (such as an emulated network volume, whose own
+    # counters are the ones its delay and limits apply to).
+    DEVICE_STATS_DEVICES = WHOLE_DISK_DEVICES + '|dm-[0-9]+'
+
+    # node-exporter counters read per device for each drain, by output key.
+    DEVICE_STATS_COUNTERS = {
+        'readBytes': 'node_disk_read_bytes_total',
+        'reads': 'node_disk_reads_completed_total',
+        'readSeconds': 'node_disk_read_time_seconds_total',
+        'busySeconds': 'node_disk_io_time_seconds_total',
+        'queueSeconds': 'node_disk_io_time_weighted_seconds_total',
+    }
+
+    def drain_device_stats(prom_url, start, end):
+        """Per-device disk reads between two Unix timestamps, for the devices
+        that read anything: [{instance, device, readBytes, reads, readIops,
+        meanReadKB, meanReadLatencyMs, meanQueueDepth, utilisation}].
+
+        The counters are read as for drain_disk_reads (from before the start
+        to just past the end); the rates are per second of the drain, since
+        the drain does the reading. meanQueueDepth (the mean number of I/Os in
+        flight) and utilisation (the fraction of time with any in flight)
+        include writes, of which a drain makes few. Empty when Prometheus has
+        no answer."""
+        eval_at = math.ceil(end) + DISK_READ_SCRAPE_SLACK_S
+        window_s = max(1, eval_at - math.floor(start))
+        duration_s = max(end - start, 1e-3)
+        values = {}
+        for key, metric in DEVICE_STATS_COUNTERS.items():
+            selector = f'{metric}{{device=~"{DEVICE_STATS_DEVICES}"}}'
+            result = prom_query_instant(
+                prom_url, counter_delta_query(selector, window_s, by='instance, device'), eval_at)
+            if not result or result.get('status') != 'success':
+                continue
+            for item in result.get('data', {}).get('result', []):
+                labels = item.get('metric', {})
+                if 'device' not in labels:
+                    continue
+                device = (labels.get('instance', ''), labels['device'])
+                values.setdefault(device, {})[key] = float(item['value'][1])
+        stats = []
+        for (instance, device), v in sorted(values.items()):
+            reads = v.get('reads', 0.0)
+            # nothing read, or a counter reset (node restart) in the window
+            if reads <= 0 or any(x < 0 for x in v.values()):
+                continue
+            read_bytes = v.get('readBytes', 0.0)
+            stats.append({
+                'instance': instance,
+                'device': device,
+                'readBytes': int(read_bytes),
+                'reads': int(reads),
+                'readIops': round(reads / duration_s, 1),
+                'meanReadKB': round(read_bytes / reads / 1024, 1),
+                'meanReadLatencyMs': round(v.get('readSeconds', 0.0) / reads * 1000, 3),
+                'meanQueueDepth': round(v.get('queueSeconds', 0.0) / duration_s, 2),
+                'utilisation': round(min(1.0, v.get('busySeconds', 0.0) / duration_s), 3),
+            })
+        return stats
+
     def write_drain_disk_reads(prom_url, windows, path):
-        """Writes {"drains": [{drainStartTime, drainEndTime, diskReadBytes}]}
-        for each drain window Prometheus could measure."""
+        """Writes {"drains": [{drainStartTime, drainEndTime, diskReadBytes,
+        devices}]} for each drain window Prometheus could measure. devices
+        (see drain_device_stats) is left out when no device read anything."""
         drains = []
         for w in windows:
             try:
-                read = drain_disk_reads(prom_url, parse_instant(w['start']),
-                                        parse_instant(w['end']))
+                start, end = parse_instant(w['start']), parse_instant(w['end'])
+                read = drain_disk_reads(prom_url, start, end)
             except (KeyError, ValueError) as e:
                 print(f'  Warning: skipping drain window {w}: {e}', file=sys.stderr)
                 continue
             if read is not None:
-                drains.append({'drainStartTime': w['start'],
-                               'drainEndTime': w['end'],
-                               'diskReadBytes': read})
+                drain = {'drainStartTime': w['start'],
+                         'drainEndTime': w['end'],
+                         'diskReadBytes': read}
+                devices = drain_device_stats(prom_url, start, end)
+                if devices:
+                    drain['devices'] = devices
+                drains.append(drain)
         os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
         with open(path, 'w') as f:
             json.dump({'drains': drains}, f, indent=2)
