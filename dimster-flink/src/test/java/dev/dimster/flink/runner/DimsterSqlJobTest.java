@@ -101,16 +101,17 @@ public class DimsterSqlJobTest {
         assertTrue(plan, plan.contains(
                 "Sink(table=[default_catalog.p0.sink], fields=[_dimster, _dimster_key, headers, timestamp])"));
         assertTrue(plan, plan.contains("where=[(event_type = 'purchase')]"));
-        assertTrue(plan, plan.contains("EmitTimeHeaders*() AS headers"));
+        // The unwritten columns go to the emit-time call (event_type folded by the filter).
+        assertTrue(plan, plan.contains("EmitTimeHeaders*(event_id, 'purchase', referrer, duration_ms) AS headers"));
     }
 
-    /** Documented behavior: expressions of the dropped columns are not evaluated. */
+    /** The query runs in full though its data columns aren't written. */
     @Test
-    public void dimsterOnlyPrunesTheDroppedColumnsExpressions() {
+    public void dimsterOnlyStillEvaluatesTheUnwrittenColumns() {
         String plan = plan(spec("JSON",
                 "SELECT _dimster, _dimster_ts, UPPER(event_type) AS event_type FROM source", 1, "DIMSTER_ONLY"));
         assertTrue(plan, plan.contains("Sink(table=[default_catalog.p0.sink], fields=[_dimster, headers, timestamp])"));
-        assertFalse(plan, plan.contains("UPPER"));
+        assertTrue(plan, plan.contains("EmitTimeHeaders*(UPPER(event_type)) AS headers"));
     }
 
     @Test

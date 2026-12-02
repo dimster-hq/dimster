@@ -174,7 +174,7 @@ The sink then writes only what consumers read:
 - `_dimster_ts` as the record timestamp;
 - the emit-time header.
 
-The query is unchanged and validated as before, so it still has to return `_dimster` and `_dimster_ts`. The source still decodes every column (the Kafka source has no projection pushdown), and filters still run, so selectivity is the same. Flink's planner drops the expressions of columns that aren't written, though, so a projection such as `UPPER(country)` isn't evaluated. Producer-to-Flink latency then leaves out the cost of computing those columns.
+The query is unchanged and validated as before, so it still has to return `_dimster` and `_dimster_ts`. It also still runs in full: a projection such as `UPPER(country)` is evaluated, filters still run, so selectivity is the same, and the source still reads the columns the query uses. Producer-to-Flink latency leaves out only the cost of writing the columns. (Flink's planner would drop the columns the sink doesn't write, and with them the expressions and source columns behind them, so Dimster passes them to the emit-time function, which ignores them.)
 
 The consumed bytes rate falls to the size of the header per record. Selectivity and end-to-end latency are measured as before.
 
