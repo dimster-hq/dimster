@@ -1,6 +1,6 @@
 package dev.dimster.flink;
 
-import dev.dimster.datagen.ResolvedDataset;
+import dev.dimster.datagen.spec.ResolvedDataset;
 import dev.dimster.kafka.KafkaConfig;
 import dev.dimster.worker.topology.VirtualTopology;
 

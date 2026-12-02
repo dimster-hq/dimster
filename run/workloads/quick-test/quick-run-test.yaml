@@ -6,16 +6,17 @@ engineConfig:
   cooldownMinutes: 0
 
 runConfig:
-  testDurationMinutes: 1     # The duration of each test point with latency recording
-  warmupDurationMinutes: 1    # The initial duration of each test point without latency recording
+  testDurationMinutes: 10     # The duration of each test point with latency recording
+  warmupDurationMinutes: 0    # The initial duration of each test point without latency recording
+  rampIntervals: 0
 
 baseWorkload:
   topics: 1
-  partitionsPerTopic: 10
+  partitionsPerTopic: 1
   messageDistributor: "NO_KEY"
   messageSize: 500
   consumerType: CONSUMER_GROUP
   consumerGroupsPerTopic: 1
-  consumersPerGroup: 10
+  consumersPerGroup: 1
   producersPerTopic: 1
   producerRate: 1000

@@ -5,10 +5,9 @@ import com.sun.net.httpserver.HttpServer;
 
 import dev.dimster.ConsumerProcMode;
 import dev.dimster.ConsumerType;
-import dev.dimster.datagen.DatasetResolver;
-import dev.dimster.datagen.DatasetSpec;
-import dev.dimster.datagen.RecordFormat;
-import dev.dimster.datagen.ResolvedDataset;
+import dev.dimster.datagen.TestSpecs;
+import dev.dimster.datagen.spec.DatasetFormat;
+import dev.dimster.datagen.spec.ResolvedDataset;
 import dev.dimster.kafka.KafkaConfig;
 import dev.dimster.utils.distributor.MessageDistributorType;
 import dev.dimster.worker.topology.TopologyPlanner;
@@ -153,10 +152,7 @@ public class FlinkPipelineTest {
     }
 
     private static ResolvedDataset clicks() {
-        var spec = new DatasetSpec();
-        spec.preset = "clicks";
-        spec.format = RecordFormat.AVRO;
-        return DatasetResolver.resolve(spec);
+        return TestSpecs.resolve("clicks", DatasetFormat.AVRO);
     }
 
     private static VirtualTopology topology() {

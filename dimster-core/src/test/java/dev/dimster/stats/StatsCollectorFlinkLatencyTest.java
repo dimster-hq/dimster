@@ -6,7 +6,7 @@ import java.time.Instant;
 import java.util.concurrent.TimeUnit;
 
 import dev.dimster.MessageType;
-import dev.dimster.datagen.RecordFormat;
+import dev.dimster.datagen.spec.DatasetFormat;
 import dev.dimster.worker.commands.PeriodStats;
 import org.junit.Test;
 
@@ -25,7 +25,7 @@ public class StatsCollectorFlinkLatencyTest {
         long emitMicros = TimeUnit.MILLISECONDS.toMicros(PUBLISH_MILLIS) + 30_000;   // 30 ms later
         Instant start = Instant.ofEpochMilli(PUBLISH_MILLIS + 100);                  // 70 ms after that
 
-        stats.flinkRecordReceived(NORMAL, RecordFormat.RAW, PUBLISH_MILLIS, emitMicros, start);
+        stats.flinkRecordReceived(NORMAL, DatasetFormat.RAW, PUBLISH_MILLIS, emitMicros, start);
 
         PeriodStats period = stats.snapshotAndReset();
         assertEquals(1, period.producerToFlinkLatency.getTotalCount());
@@ -43,9 +43,9 @@ public class StatsCollectorFlinkLatencyTest {
         long emitMicros = TimeUnit.MILLISECONDS.toMicros(PUBLISH_MILLIS) + 30_000;
         Instant start = Instant.ofEpochMilli(PUBLISH_MILLIS + 100);
 
-        stats.flinkRecordReceived(new byte[]{MessageType.PROBE}, RecordFormat.RAW, PUBLISH_MILLIS, emitMicros, start);
+        stats.flinkRecordReceived(new byte[]{MessageType.PROBE}, DatasetFormat.RAW, PUBLISH_MILLIS, emitMicros, start);
         // A Flink clock behind the producer's: only the downstream half is positive.
-        stats.flinkRecordReceived(NORMAL, RecordFormat.RAW, PUBLISH_MILLIS,
+        stats.flinkRecordReceived(NORMAL, DatasetFormat.RAW, PUBLISH_MILLIS,
                 TimeUnit.MILLISECONDS.toMicros(PUBLISH_MILLIS) - 1_000, start);
 
         PeriodStats period = stats.snapshotAndReset();

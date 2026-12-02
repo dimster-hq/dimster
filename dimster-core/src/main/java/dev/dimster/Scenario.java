@@ -2,7 +2,7 @@ package dev.dimster;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 
-import dev.dimster.datagen.DatasetSpec;
+import dev.dimster.datagen.spec.DatasetSpec;
 import dev.dimster.engines.drainbacklog.DrainBacklogDimensions;
 import dev.dimster.engines.explore.ExploreDimensions;
 import dev.dimster.engines.run.RunDimensions;

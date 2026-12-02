@@ -1,6 +1,6 @@
 package dev.dimster.flink;
 
-import dev.dimster.datagen.RecordFormat;
+import dev.dimster.datagen.spec.DatasetFormat;
 import dev.dimster.kafka.ConsumerCallback;
 
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -31,18 +31,8 @@ public final class FlinkEmitTime {
      * Calls {@link ConsumerCallback#flinkRecordReceived} if a Flink job stamped
      * the record. Consumers call it right after {@code messageReceived}.
      */
-    public static void report(ConsumerCallback callback, ConsumerRecord<String, byte[]> record,
-                              RecordFormat format, Instant processingStartTime) {
-        long emitMicros = micros(record.headers());
-        if (emitMicros >= 0) {
-            callback.flinkRecordReceived(record.value(), format, record.timestamp(), emitMicros,
-                    processingStartTime);
-        }
-    }
-
-    /** Zero-copy {@link ByteBuffer} overload used by consumer wrappers. */
-    public static void reportBuffer(ConsumerCallback callback, ConsumerRecord<String, ByteBuffer> record,
-                                    RecordFormat format, Instant processingStartTime) {
+    public static void report(ConsumerCallback callback, ConsumerRecord<String, Object> record,
+                              DatasetFormat format, Instant processingStartTime) {
         long emitMicros = micros(record.headers());
         if (emitMicros >= 0) {
             callback.flinkRecordReceived(record.value(), format, record.timestamp(), emitMicros,

@@ -18,7 +18,7 @@ import dev.dimster.ProducerRateSchedule;
 import dev.dimster.ScenarioExpander.TestPoint;
 import dev.dimster.coordinator.ModifyRequest;
 import dev.dimster.coordinator.ModifyResult;
-import dev.dimster.datagen.ResolvedDataset;
+import dev.dimster.datagen.spec.ResolvedDataset;
 import dev.dimster.worker.commands.ProducerWorkAssignment;
 import dev.dimster.kafka.KafkaConfig;
 import dev.dimster.utils.distributor.MessageDistributorType;
@@ -441,10 +441,10 @@ public class TestPointMutator {
                     "messageSize does not apply when the test point generates a dataset");
         }
         if (mutated.messageDistributor() != current.messageDistributor()
-                && (mutated.messageDistributor() == MessageDistributorType.KEY_COLUMN
-                        || current.messageDistributor() == MessageDistributorType.KEY_COLUMN)) {
+                && (mutated.messageDistributor() == MessageDistributorType.KEY_FIELD
+                        || current.messageDistributor() == MessageDistributorType.KEY_FIELD)) {
             throw new IllegalArgumentException(
-                    "messageDistributor KEY_COLUMN is tied to the dataset's keyColumn and can't be switched live");
+                    "messageDistributor KEY_FIELD is tied to the dataset's keyField and can't be switched live");
         }
         if (mutated.consumerType() != current.consumerType()) {
             throw new IllegalArgumentException(

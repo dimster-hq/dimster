@@ -3,15 +3,20 @@ package dev.dimster.datagen;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.dimster.MessageType;
+import dev.dimster.datagen.spec.DatasetFormat;
+import dev.dimster.datagen.spec.DatasetResolver;
+import dev.dimster.datagen.spec.DatasetSpec;
+import dev.dimster.datagen.spec.FieldSpec;
+import dev.dimster.datagen.spec.ResolvedDataset;
 import dev.dimster.engines.correctness.CorrectnessPayload;
 import org.junit.Test;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 
-import static dev.dimster.datagen.RecordFormatTest.col;
-import static dev.dimster.datagen.RecordFormatTest.columns;
-import static dev.dimster.datagen.RecordFormatTest.spec;
+import static dev.dimster.datagen.TestSpecs.field;
+import static dev.dimster.datagen.TestSpecs.fields;
+import static dev.dimster.datagen.TestSpecs.spec;
 import static org.junit.Assert.*;
 
 /** Checks how printContents renders records in each format. */
@@ -20,26 +25,26 @@ public class RecordPrinterTest {
     private static final byte[] HEADER = {MessageType.NORMAL};
     private static final ResolvedDataset PAYLOAD = DatasetResolver.payloadDataset(99, 0.5, 1, null);
 
-    /** Every column type, nullable ones included, and no wall-clock columns. */
-    private static DatasetSpec allTypes(RecordFormat format) {
-        return spec(format, columns(
-                "id", col(ColumnSpec.Type.SEQUENCE, c -> {}),
-                "user", col(ColumnSpec.Type.LONG, c -> { c.cardinality = 1000L; c.nullRate = 0.3; }),
-                "zone", col(ColumnSpec.Type.INT, c -> { c.min = -5.0; c.max = 300.0; }),
-                "price", col(ColumnSpec.Type.DOUBLE, c -> { c.min = 0.0; c.max = 1e6; c.scale = 2; c.nullRate = 0.2; }),
-                "ratio", col(ColumnSpec.Type.DOUBLE, c -> {}),
-                "gift", col(ColumnSpec.Type.BOOLEAN, c -> {}),
-                "name", col(ColumnSpec.Type.STRING, c -> { c.kind = ColumnSpec.Kind.FULL_NAME; c.nullRate = 0.1; }),
-                "quote", col(ColumnSpec.Type.STRING, c -> c.values = List.of("say \"hi\"", "a\\b", "é"))));
+    /** Every field type, nullable ones included, and no wall-clock fields. */
+    private static DatasetSpec allTypes(DatasetFormat format) {
+        return spec(format, fields(
+                "id", field(FieldSpec.Type.SEQUENCE, c -> {}),
+                "user", field(FieldSpec.Type.LONG, c -> { c.cardinality = 1000L; c.nullRate = 0.3; }),
+                "zone", field(FieldSpec.Type.INT, c -> { c.min = -5.0; c.max = 300.0; }),
+                "price", field(FieldSpec.Type.DOUBLE, c -> { c.min = 0.0; c.max = 1e6; c.scale = 2; c.nullRate = 0.2; }),
+                "ratio", field(FieldSpec.Type.DOUBLE, c -> {}),
+                "gift", field(FieldSpec.Type.BOOLEAN, c -> {}),
+                "name", field(FieldSpec.Type.STRING, c -> { c.kind = FieldSpec.Kind.FULL_NAME; c.nullRate = 0.1; }),
+                "quote", field(FieldSpec.Type.STRING, c -> c.values = List.of("say \"hi\"", "a\\b", "é"))));
     }
 
     @Test
     public void avroRecordsPrintExactlyAsTheirJsonEncoding() {
         // The same seed and producer give the same rows in both formats.
-        ResolvedDataset avro = DatasetResolver.resolve(allTypes(RecordFormat.AVRO));
-        ResolvedDataset json = DatasetResolver.resolve(allTypes(RecordFormat.JSON));
-        RowGenerator avroRows = new DatasetGenerator(avro).newRowGenerator("producer-0", 0);
-        RowGenerator jsonRows = new DatasetGenerator(json).newRowGenerator("producer-0", 0);
+        ResolvedDataset avro = DatasetResolver.resolve(allTypes(DatasetFormat.AVRO));
+        ResolvedDataset json = DatasetResolver.resolve(allTypes(DatasetFormat.JSON));
+        EncodedRecordGenerator avroRows = new DatasetGenerator(avro).newEncodedGenerator("producer-0", 0);
+        EncodedRecordGenerator jsonRows = new DatasetGenerator(json).newEncodedGenerator("producer-0", 0);
         RecordPrinter printer = new RecordPrinter(avro);
         byte[] correctness = CorrectnessPayload.header(3, 42, 1000L, true);
         for (int i = 0; i < 2000; i++) {
@@ -52,14 +57,14 @@ public class RecordPrinterTest {
     @Test
     public void presetRecordsPrintAsValidJsonInBothFormats() throws Exception {
         ObjectMapper mapper = new ObjectMapper();
-        for (String preset : List.of("clicks", "orders", "taxi")) {
-            for (RecordFormat format : List.of(RecordFormat.AVRO, RecordFormat.JSON)) {
-                ResolvedDataset dataset = RecordFormatTest.resolve(preset, format);
+        for (String preset : List.of("clicks", "orders", "taxi", "wide50")) {
+            for (DatasetFormat format : List.of(DatasetFormat.AVRO, DatasetFormat.JSON)) {
+                ResolvedDataset dataset = TestSpecs.resolve(preset, format);
                 RecordPrinter printer = new RecordPrinter(dataset);
-                RowGenerator rows = new DatasetGenerator(dataset).newRowGenerator("producer-0", 0);
+                EncodedRecordGenerator rows = new DatasetGenerator(dataset).newEncodedGenerator("producer-0", 0);
                 for (int i = 0; i < 200; i++) {
                     JsonNode node = mapper.readTree(printer.render(rows.next(HEADER)));
-                    assertEquals(preset + "/" + format, dataset.columns().size() + 1, node.size());
+                    assertEquals(preset + "/" + format, dataset.fields().size() + 1, node.size());
                 }
             }
         }
@@ -79,19 +84,19 @@ public class RecordPrinterTest {
 
     @Test
     public void undecodableAndOversizedValuesAreHandled() {
-        ResolvedDataset avro = RecordFormatTest.resolve("clicks", RecordFormat.AVRO);
+        ResolvedDataset avro = TestSpecs.resolve("clicks", DatasetFormat.AVRO);
         RecordPrinter printer = new RecordPrinter(avro);
         assertEquals("<undecodable 3 bytes>", printer.render(new byte[]{2, 0, 5}));
         // A valid record with trailing garbage is not a record of this dataset.
-        byte[] record = new DatasetGenerator(avro).newRowGenerator("producer-0", 0).next(HEADER);
+        byte[] record = new DatasetGenerator(avro).newEncodedGenerator("producer-0", 0).next(HEADER);
         byte[] padded = java.util.Arrays.copyOf(record, record.length + 4);
         assertTrue(printer.render(padded).startsWith("<undecodable"));
         assertEquals("null", printer.render(null));
 
-        ResolvedDataset longText = DatasetResolver.resolve(spec(RecordFormat.JSON, columns(
-                "text", col(ColumnSpec.Type.STRING, c -> { c.kind = ColumnSpec.Kind.ALPHANUMERIC; c.length = List.of(5000, 5000); }))));
+        ResolvedDataset longText = DatasetResolver.resolve(spec(DatasetFormat.JSON, fields(
+                "text", field(FieldSpec.Type.STRING, c -> { c.kind = FieldSpec.Kind.ALPHANUMERIC; c.length = List.of(5000, 5000); }))));
         String rendered = new RecordPrinter(longText)
-                .render(new DatasetGenerator(longText).newRowGenerator("producer-0", 0).next(HEADER));
+                .render(new DatasetGenerator(longText).newEncodedGenerator("producer-0", 0).next(HEADER));
         assertEquals(RecordPrinter.MAX_CHARS + "...(truncated)".length(), rendered.length());
     }
 
@@ -105,15 +110,15 @@ public class RecordPrinterTest {
 
     @Test
     public void flinkOutputAvroIsSummarisedNotDecodedWithTheDatasetSchema() {
-        ResolvedDataset avro = DatasetResolver.resolve(allTypes(RecordFormat.AVRO));
-        byte[] record = new DatasetGenerator(avro).newRowGenerator("producer-0", 0).next(HEADER);
+        ResolvedDataset avro = DatasetResolver.resolve(allTypes(DatasetFormat.AVRO));
+        byte[] record = new DatasetGenerator(avro).newEncodedGenerator("producer-0", 0).next(HEADER);
         String text = RecordPrinter.forTransformedRecords(avro).render(record);
         assertEquals("<normal, " + record.length + " bytes, Avro with the Flink SQL's output schema>", text);
     }
 
     @Test
     public void flinkOutputJsonIsPrintedAsIs() {
-        ResolvedDataset json = DatasetResolver.resolve(allTypes(RecordFormat.JSON));
+        ResolvedDataset json = DatasetResolver.resolve(allTypes(DatasetFormat.JSON));
         byte[] projected = "{\"_dimster\":\"00\",\"city\":\"Paris\"}".getBytes(StandardCharsets.UTF_8);
         assertEquals(new String(projected, StandardCharsets.UTF_8),
                 RecordPrinter.forTransformedRecords(json).render(projected));

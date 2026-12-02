@@ -1,0 +1,90 @@
+# A wide, deliberately synthetic table of 50 fields, for measuring what
+# reading a subset of fields or rows costs rather than for realism. Fields
+# are grouped by width and named by group, so a projection's share of the
+# bytes is easy to reason about: l = long, i = int, d = double, b = boolean,
+# c = short string, m = medium string (UUID, URL, email), t = long text.
+#
+# bucket and r01 both hold 0-99, uniformly. bucket is clustered: each value
+# is held for runLength rows, so a filter such as "bucket < 10" lets whole
+# batches be ruled out by their min/max (about 10% of batches match). r01 is
+# not clustered, so a filter on it can only drop rows, never batches. A
+# workload can override bucket's runLength to suit its batch size (one
+# producer's rows are spread over partitions, which shortens the runs each
+# partition sees).
+#
+# A few fields (i10, d05, c08, m03, t02) are 10% null. About 590 bytes per
+# record as AVRO and 1070 as JSON. Of the AVRO bytes, the two text fields are
+# about half, the medium strings 16%, the longs 12% and the short strings 10%;
+# the other 40 fields share the rest. It compresses poorly (zstd about 1.6 for
+# AVRO), mostly because of the random text, UUIDs and wide random longs.
+fields:
+  event_id:   {type: SEQUENCE}
+  event_time: {type: TIMESTAMP, jitterMs: 1000}
+  bucket:     {type: INT, min: 0, max: 99, cardinality: 100, scramble: false, runLength: 5000}
+  r01:        {type: INT, min: 0, max: 99, cardinality: 100}
+
+  # Longs: random over a wide range, skewed ids, and small counters.
+  l01: {type: LONG, min: 0, max: 1000000000000000}
+  l02: {type: LONG, min: 0, max: 1000000000000000}
+  l03: {type: LONG, min: 0, max: 1000000000000000}
+  l04: {type: LONG, min: 0, max: 1000000000000000}
+  l05: {type: LONG, min: 0, max: 1000000000000000}
+  l06: {type: LONG, min: 1, max: 99999999, cardinality: 100000, distribution: ZIPF, skew: 0.8}
+  l07: {type: LONG, min: 1, max: 99999999, cardinality: 100000, distribution: ZIPF, skew: 0.8}
+  l08: {type: LONG, min: 1, max: 99999999, cardinality: 100000, distribution: ZIPF, skew: 0.8}
+  l09: {type: LONG, min: 1, max: 99999999, cardinality: 10000, distribution: ZIPF, skew: 1.1}
+  l10: {type: LONG, min: 1, max: 99999999, cardinality: 10000, distribution: ZIPF, skew: 1.1}
+  l11: {type: LONG, min: 0, max: 1000000}
+  l12: {type: LONG, min: 0, max: 1000000}
+  l13: {type: LONG, min: 0, max: 1000000, distribution: NORMAL}
+  l14: {type: LONG, min: 0, max: 1000000, distribution: NORMAL}
+
+  # Ints: small uniform ranges and skewed codes.
+  i01: {type: INT, min: 0, max: 1000}
+  i02: {type: INT, min: 0, max: 1000}
+  i03: {type: INT, min: 0, max: 1000}
+  i04: {type: INT, min: 0, max: 100000}
+  i05: {type: INT, min: 0, max: 100000}
+  i06: {type: INT, min: 1, max: 50, cardinality: 50, distribution: ZIPF, skew: 1.2, scramble: false}
+  i07: {type: INT, min: 1, max: 50, cardinality: 50, distribution: ZIPF, skew: 1.2, scramble: false}
+  i08: {type: INT, min: 1, max: 10, cardinality: 10, distribution: ZIPF, skew: 1.5, scramble: false}
+  i09: {type: INT, min: 1, max: 10, cardinality: 10, distribution: ZIPF, skew: 1.5, scramble: false}
+  i10: {type: INT, min: 0, max: 1000, nullRate: 0.1}
+
+  # Doubles.
+  d01: {type: DOUBLE, min: 0, max: 1000, scale: 2}
+  d02: {type: DOUBLE, min: 0, max: 1000, scale: 2}
+  d03: {type: DOUBLE, min: 0, max: 1, scale: 4}
+  d04: {type: DOUBLE, min: 0, max: 100, distribution: NORMAL, scale: 2}
+  d05: {type: DOUBLE, min: 0, max: 100, distribution: NORMAL, scale: 2, nullRate: 0.1}
+
+  # Booleans.
+  b01: {type: BOOLEAN, trueRate: 0.5}
+  b02: {type: BOOLEAN, trueRate: 0.1}
+  b03: {type: BOOLEAN, trueRate: 0.9}
+  b04: {type: BOOLEAN, trueRate: 0.01}
+
+  # Short, low-cardinality strings.
+  c01:
+    type: STRING
+    values:  [alpha, beta, gamma, delta, epsilon]
+    weights: [50, 25, 15, 7, 3]
+  c02: {type: STRING, kind: COUNTRY, distribution: ZIPF, skew: 1.1}
+  c03: {type: STRING, kind: CITY, distribution: ZIPF, skew: 1.0}
+  c04: {type: STRING, kind: WORD, cardinality: 100}
+  c05:
+    type: STRING
+    values:  [NEW, ACTIVE, PENDING, CLOSED, FAILED]
+    weights: [10, 60, 15, 12, 3]
+  c06: {type: STRING, kind: ALPHANUMERIC, length: [8, 8], cardinality: 1000, distribution: ZIPF, skew: 1.0}
+  c07: {type: STRING, kind: FIRST_NAME, distribution: ZIPF, skew: 1.0}
+  c08: {type: STRING, kind: DOMAIN, distribution: ZIPF, skew: 1.0, nullRate: 0.1}
+
+  # Medium strings.
+  m01: {type: STRING, kind: UUID}
+  m02: {type: STRING, kind: URL, cardinality: 50000, distribution: ZIPF, skew: 1.1}
+  m03: {type: STRING, kind: EMAIL, cardinality: 100000, nullRate: 0.1}
+
+  # Long text.
+  t01: {type: STRING, kind: SENTENCE, words: [20, 40]}
+  t02: {type: STRING, kind: SENTENCE, words: [20, 40], nullRate: 0.1}

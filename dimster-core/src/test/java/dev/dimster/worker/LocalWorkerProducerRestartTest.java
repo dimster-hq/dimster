@@ -16,7 +16,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
-import dev.dimster.datagen.DatasetResolver;
+import dev.dimster.datagen.RecordValues;
+import dev.dimster.datagen.spec.DatasetResolver;
 import dev.dimster.kafka.KafkaProducerWrapper;
 import dev.dimster.spi.kafka.RawProducer;
 import dev.dimster.utils.distributor.MessageDistributorType;
@@ -145,14 +146,14 @@ public class LocalWorkerProducerRestartTest {
         f.set(target, value);
     }
 
-    private static class FakeRawProducer implements RawProducer<String, byte[]> {
+    private static class FakeRawProducer implements RawProducer<String, Object> {
         final CountDownLatch firstSend = new CountDownLatch(1);
         final AtomicInteger sendCount = new AtomicInteger(0);
         final AtomicBoolean closed = new AtomicBoolean(false);
         final AtomicBoolean sendAfterClose = new AtomicBoolean(false);
 
         @Override
-        public Future<RecordMetadata> send(ProducerRecord<String, byte[]> record, Callback callback) {
+        public Future<RecordMetadata> send(ProducerRecord<String, Object> record, Callback callback) {
             if (closed.get()) {
                 sendAfterClose.set(true);
                 throw new IllegalStateException("Cannot perform operation after producer has been closed");
@@ -171,7 +172,7 @@ public class LocalWorkerProducerRestartTest {
     }
 
     /** Completes sends via Kafka's Callback (failing every 25th send with TimeoutException). */
-    private static class CompletingRawProducer implements RawProducer<String, byte[]> {
+    private static class CompletingRawProducer implements RawProducer<String, Object> {
         final CountDownLatch reachedTarget;
         final AtomicInteger sendCount = new AtomicInteger(0);
 
@@ -180,7 +181,7 @@ public class LocalWorkerProducerRestartTest {
         }
 
         @Override
-        public Future<RecordMetadata> send(ProducerRecord<String, byte[]> record, Callback callback) {
+        public Future<RecordMetadata> send(ProducerRecord<String, Object> record, Callback callback) {
             int n = sendCount.incrementAndGet();
             if (callback != null) {
                 if (n % 25 == 0) {
@@ -189,7 +190,7 @@ public class LocalWorkerProducerRestartTest {
                     int p = record.partition() != null ? record.partition() : 0;
                     var tp = new org.apache.kafka.common.TopicPartition(record.topic(), p);
                     callback.onCompletion(new RecordMetadata(tp, 0, n, System.currentTimeMillis(), 0,
-                            record.value().length), null);
+                            RecordValues.sizeOf(record.value())), null);
                 }
             }
             reachedTarget.countDown();

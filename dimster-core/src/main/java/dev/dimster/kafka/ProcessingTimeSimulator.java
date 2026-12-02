@@ -1,13 +1,13 @@
 package dev.dimster.kafka;
 
 import dev.dimster.MessageType;
-import dev.dimster.datagen.RecordFormat;
+import dev.dimster.datagen.RecordValues;
+import dev.dimster.datagen.spec.DatasetFormat;
 import dev.dimster.utils.Sleeper;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -87,10 +87,10 @@ public class ProcessingTimeSimulator {
      * @return total sleep time in milliseconds
      */
     public long processBatch(
-            List<ConsumerRecord<String, ByteBuffer>> records,
+            List<ConsumerRecord<String, Object>> records,
             AtomicBoolean closing,
             ConsumerCallback callback,
-            RecordFormat format,
+            DatasetFormat format,
             Instant deliveryTime,
             MessageProcessor messageProcessor) {
 
@@ -118,8 +118,8 @@ public class ProcessingTimeSimulator {
      * types (AVAILABILITY, PROBE) and empty payloads complete instantly.
      * {@code format} locates the message type within the value.
      */
-    private static boolean appliesProcessingTime(ConsumerRecord<String, ByteBuffer> record, RecordFormat format) {
-        int marker = format.typeOfBuffer(record.value());
+    private static boolean appliesProcessingTime(ConsumerRecord<String, Object> record, DatasetFormat format) {
+        int marker = RecordValues.typeOf(format, record.value());
         return marker == MessageType.NORMAL || marker == MessageType.CORRECTNESS;
     }
 
@@ -134,10 +134,10 @@ public class ProcessingTimeSimulator {
      * Each message starts after all prior messages have finished.
      */
     private long processBatchSequential(
-            List<ConsumerRecord<String, ByteBuffer>> records,
+            List<ConsumerRecord<String, Object>> records,
             AtomicBoolean closing,
             ConsumerCallback callback,
-            RecordFormat format,
+            DatasetFormat format,
             Instant deliveryTime,
             MessageProcessor messageProcessor) {
 
@@ -178,10 +178,10 @@ public class ProcessingTimeSimulator {
      * simulating work-stealing behavior. Sleep once for the slowest worker's total time.
      */
     private long processBatchConstrained(
-            List<ConsumerRecord<String, ByteBuffer>> records,
+            List<ConsumerRecord<String, Object>> records,
             AtomicBoolean closing,
             ConsumerCallback callback,
-            RecordFormat format,
+            DatasetFormat format,
             Instant deliveryTime,
             MessageProcessor messageProcessor) {
 
@@ -242,10 +242,10 @@ public class ProcessingTimeSimulator {
      * sleep once for the maximum processing time.
      */
     private long processBatchFullParallel(
-            List<ConsumerRecord<String, ByteBuffer>> records,
+            List<ConsumerRecord<String, Object>> records,
             AtomicBoolean closing,
             ConsumerCallback callback,
-            RecordFormat format,
+            DatasetFormat format,
             Instant deliveryTime,
             MessageProcessor messageProcessor) {
 
@@ -292,9 +292,9 @@ public class ProcessingTimeSimulator {
      * @param format the layout of the record value, to find its message type
      * @return CompletedRecord if processed immediately, null if queued
      */
-    public CompletedRecord offerAsync(ConsumerRecord<String, ByteBuffer> record,
+    public CompletedRecord offerAsync(ConsumerRecord<String, Object> record,
                                       Instant deliveryTime,
-                                      RecordFormat format) {
+                                      DatasetFormat format) {
         if (!continuousMode) {
             throw new IllegalStateException("offerAsync() requires continuousMode=true");
         }
@@ -411,12 +411,12 @@ public class ProcessingTimeSimulator {
      * records past their deadline on {@code drainTo()}.
      */
     static class DelayedRecord implements Delayed {
-        final ConsumerRecord<String, ByteBuffer> record;
+        final ConsumerRecord<String, Object> record;
         final Instant deliveryTime;
         final Instant simulatedStartTime;
         final long deadlineNanos;
 
-        DelayedRecord(ConsumerRecord<String, ByteBuffer> record,
+        DelayedRecord(ConsumerRecord<String, Object> record,
                       Instant deliveryTime,
                       Instant simulatedStartTime,
                       long processingMs,
@@ -443,9 +443,9 @@ public class ProcessingTimeSimulator {
 
     /**
      * Completed record with full ConsumerRecord and timing information for processing.
-     * Returned by {@link #drainCompleted()} and {@link #offerAsync(ConsumerRecord, Instant, RecordFormat)}.
+     * Returned by {@link #drainCompleted()} and {@link #offerAsync(ConsumerRecord, Instant, DatasetFormat)}.
      */
-    public record CompletedRecord(ConsumerRecord<String, ByteBuffer> record,
+    public record CompletedRecord(ConsumerRecord<String, Object> record,
                                    Instant deliveryTime, Instant simulatedStartTime) {}
 
     /**

@@ -21,7 +21,7 @@ import com.sun.net.httpserver.HttpServer;
 import dev.dimster.ProducerRateSchedule;
 import dev.dimster.availability.AvailabilityConfig;
 import dev.dimster.availability.AvailabilityResult;
-import dev.dimster.datagen.ResolvedDataset;
+import dev.dimster.datagen.spec.ResolvedDataset;
 import dev.dimster.engines.correctness.CorrectnessConfig;
 import dev.dimster.engines.correctness.CorrectnessResult;
 import dev.dimster.kafka.KafkaConfig;

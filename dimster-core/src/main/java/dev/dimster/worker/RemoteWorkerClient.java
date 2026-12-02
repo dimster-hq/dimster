@@ -1,5 +1,6 @@
 package dev.dimster.worker;
 
+import dev.dimster.datagen.spec.ResolvedDataset;
 import static dev.dimster.stats.StatsCollector.E2E_LATENCY_MAX_MICROS;
 import static dev.dimster.stats.StatsCollector.NON_E2E_LATENCY_MAX_MICROS;
 
@@ -41,7 +42,6 @@ import dev.dimster.availability.AvailabilityConfig;
 import dev.dimster.availability.AvailabilityRecorder;
 import dev.dimster.availability.AvailabilityResult;
 import dev.dimster.availability.ProbeAssignment;
-import dev.dimster.datagen.ResolvedDataset;
 import dev.dimster.engines.correctness.CorrectnessConfig;
 import dev.dimster.engines.correctness.CorrectnessResult;
 import dev.dimster.kafka.KafkaConfig;

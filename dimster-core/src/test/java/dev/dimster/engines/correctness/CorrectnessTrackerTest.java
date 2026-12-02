@@ -1,15 +1,16 @@
 package dev.dimster.engines.correctness;
 
+import dev.dimster.datagen.DatasetGenerator;
+import dev.dimster.datagen.EncodedRecordGenerator;
+import dev.dimster.datagen.RecordValues;
+import dev.dimster.datagen.spec.DatasetResolver;
+import dev.dimster.datagen.spec.DatasetSpec;
 import static org.junit.Assert.*;
 
 import java.time.Instant;
 
 import dev.dimster.MessageType;
-import dev.dimster.datagen.DatasetGenerator;
-import dev.dimster.datagen.DatasetResolver;
-import dev.dimster.datagen.DatasetSpec;
-import dev.dimster.datagen.RecordFormat;
-import dev.dimster.datagen.RowGenerator;
+import dev.dimster.datagen.spec.DatasetFormat;
 import dev.dimster.stats.StatsCollector;
 import org.junit.Before;
 import org.junit.Test;
@@ -43,7 +44,7 @@ public class CorrectnessTrackerTest {
     @Test
     public void probeMessagesAreIgnoredByChecker() {
         byte[] probe = new byte[24];
-        tracker.messageReceived(probe, RecordFormat.RAW, "test-topic", 0, System.currentTimeMillis(), Instant.now(), Instant.now());
+        tracker.messageReceived(probe, DatasetFormat.RAW, "test-topic", 0, System.currentTimeMillis(), Instant.now(), Instant.now());
 
         assertEquals(0, checker.getTotalReceived());
     }
@@ -55,7 +56,7 @@ public class CorrectnessTrackerTest {
     @Test
     public void randomPayloadsAreIgnoredByChecker() {
         byte[] randomPayload = new byte[256];
-        tracker.messageReceived(randomPayload, RecordFormat.RAW, "test-topic", 0, System.currentTimeMillis(), Instant.now(), Instant.now());
+        tracker.messageReceived(randomPayload, DatasetFormat.RAW, "test-topic", 0, System.currentTimeMillis(), Instant.now(), Instant.now());
 
         assertEquals(0, checker.getTotalReceived());
     }
@@ -67,7 +68,7 @@ public class CorrectnessTrackerTest {
     public void correctnessPayloadsAreTracked() {
         byte[] payload = new byte[64];
         CorrectnessPayload.encode(payload, 0, 0, System.currentTimeMillis(), false);
-        tracker.messageReceived(payload, RecordFormat.RAW, "test-topic", 0, System.currentTimeMillis(), Instant.now(), Instant.now());
+        tracker.messageReceived(payload, DatasetFormat.RAW, "test-topic", 0, System.currentTimeMillis(), Instant.now(), Instant.now());
 
         assertEquals(1, checker.getTotalReceived());
     }
@@ -83,7 +84,7 @@ public class CorrectnessTrackerTest {
             CorrectnessPayload.encode(payload, producerId, seq,
                     System.currentTimeMillis(), true);
             checker.messageSent(producerId, seq, "test-topic");
-            tracker.messageReceived(payload, RecordFormat.RAW, "test-topic", 0, System.currentTimeMillis(), Instant.now(), Instant.now());
+            tracker.messageReceived(payload, DatasetFormat.RAW, "test-topic", 0, System.currentTimeMillis(), Instant.now(), Instant.now());
         }
 
         assertEquals(100, checker.getTotalSent());
@@ -109,7 +110,7 @@ public class CorrectnessTrackerTest {
             CorrectnessPayload.encode(payload, producerId, seq,
                     System.currentTimeMillis(), false);
             checker.messageSent(producerId, seq, "test-topic");
-            tracker.messageReceived(payload, RecordFormat.RAW, "test-topic", 0, System.currentTimeMillis(), Instant.now(), Instant.now());
+            tracker.messageReceived(payload, DatasetFormat.RAW, "test-topic", 0, System.currentTimeMillis(), Instant.now(), Instant.now());
         }
 
         // Phase 2: test — sequences continue from 50 (NO reset)
@@ -118,7 +119,7 @@ public class CorrectnessTrackerTest {
             CorrectnessPayload.encode(payload, producerId, seq,
                     System.currentTimeMillis(), false);
             checker.messageSent(producerId, seq, "test-topic");
-            tracker.messageReceived(payload, RecordFormat.RAW, "test-topic", 0, System.currentTimeMillis(), Instant.now(), Instant.now());
+            tracker.messageReceived(payload, DatasetFormat.RAW, "test-topic", 0, System.currentTimeMillis(), Instant.now(), Instant.now());
         }
 
         // Totals include both warmup and test
@@ -140,7 +141,7 @@ public class CorrectnessTrackerTest {
         byte[] probe = new byte[24]; // all zeros — MessageType.NORMAL
 
         // Probe before test
-        tracker.messageReceived(probe, RecordFormat.RAW, "test-topic", 0, System.currentTimeMillis(), Instant.now(), Instant.now());
+        tracker.messageReceived(probe, DatasetFormat.RAW, "test-topic", 0, System.currentTimeMillis(), Instant.now(), Instant.now());
 
         // Real correctness messages
         for (long seq = 0; seq < 10; seq++) {
@@ -148,12 +149,12 @@ public class CorrectnessTrackerTest {
             CorrectnessPayload.encode(payload, producerId, seq,
                     System.currentTimeMillis(), true);
             checker.messageSent(producerId, seq, "test-topic");
-            tracker.messageReceived(payload, RecordFormat.RAW, "test-topic", 0, System.currentTimeMillis(), Instant.now(), Instant.now());
+            tracker.messageReceived(payload, DatasetFormat.RAW, "test-topic", 0, System.currentTimeMillis(), Instant.now(), Instant.now());
         }
 
         // More probes during test
-        tracker.messageReceived(probe, RecordFormat.RAW, "test-topic", 0, System.currentTimeMillis(), Instant.now(), Instant.now());
-        tracker.messageReceived(probe, RecordFormat.RAW, "test-topic", 1, System.currentTimeMillis(), Instant.now(), Instant.now());
+        tracker.messageReceived(probe, DatasetFormat.RAW, "test-topic", 0, System.currentTimeMillis(), Instant.now(), Instant.now());
+        tracker.messageReceived(probe, DatasetFormat.RAW, "test-topic", 1, System.currentTimeMillis(), Instant.now(), Instant.now());
 
         assertEquals(10, checker.getTotalSent());
         assertEquals(10, checker.getTotalReceived());
@@ -175,7 +176,7 @@ public class CorrectnessTrackerTest {
         // Corrupt a data byte (after the type byte)
         payload[6] ^= 0xFF;
 
-        tracker.messageReceived(payload, RecordFormat.RAW, "test-topic", 0, System.currentTimeMillis(), Instant.now(), Instant.now());
+        tracker.messageReceived(payload, DatasetFormat.RAW, "test-topic", 0, System.currentTimeMillis(), Instant.now(), Instant.now());
 
         assertEquals(1, checker.getCrcFailureCount());
     }
@@ -189,7 +190,7 @@ public class CorrectnessTrackerTest {
 
         // Probes
         for (int i = 0; i < 3; i++) {
-            tracker.messageReceived(probe, RecordFormat.RAW, "test-topic", i, System.currentTimeMillis(), Instant.now(), Instant.now());
+            tracker.messageReceived(probe, DatasetFormat.RAW, "test-topic", i, System.currentTimeMillis(), Instant.now(), Instant.now());
         }
 
         // Producer 0: 10 messages
@@ -198,7 +199,7 @@ public class CorrectnessTrackerTest {
             CorrectnessPayload.encode(payload, 0, seq,
                     System.currentTimeMillis(), false);
             checker.messageSent(0, seq, "test-topic");
-            tracker.messageReceived(payload, RecordFormat.RAW, "test-topic", 0, System.currentTimeMillis(), Instant.now(), Instant.now());
+            tracker.messageReceived(payload, DatasetFormat.RAW, "test-topic", 0, System.currentTimeMillis(), Instant.now(), Instant.now());
         }
 
         // Producer 1: 10 messages, lose seq 5
@@ -208,7 +209,7 @@ public class CorrectnessTrackerTest {
                     System.currentTimeMillis(), false);
             checker.messageSent(1, seq, "test-topic");
             if (seq != 5) {
-                tracker.messageReceived(payload, RecordFormat.RAW, "test-topic", 1, System.currentTimeMillis(), Instant.now(), Instant.now());
+                tracker.messageReceived(payload, DatasetFormat.RAW, "test-topic", 1, System.currentTimeMillis(), Instant.now(), Instant.now());
             }
         }
 
@@ -228,9 +229,9 @@ public class CorrectnessTrackerTest {
      */
     @Test
     public void datasetRecordsAreTrackedThroughTheirHeader() {
-        for (RecordFormat format : new RecordFormat[]{RecordFormat.AVRO, RecordFormat.JSON}) {
+        for (DatasetFormat format : new DatasetFormat[]{DatasetFormat.AVRO, DatasetFormat.JSON}) {
             setUp();
-            RowGenerator rows = datasetRows(format);
+            EncodedRecordGenerator rows = datasetRows(format);
             for (long seq = 0; seq < 50; seq++) {
                 byte[] header = CorrectnessPayload.header(7, seq, System.currentTimeMillis(), true);
                 checker.messageSent(7, seq, "test-topic");
@@ -253,17 +254,17 @@ public class CorrectnessTrackerTest {
     @Test
     public void corruptedDatasetHeaderFailsTheCrc() {
         byte[] header = CorrectnessPayload.header(1, 0, System.currentTimeMillis(), true);
-        byte[] record = datasetRows(RecordFormat.AVRO).next(header);
+        byte[] record = datasetRows(DatasetFormat.AVRO).next(header);
         // Avro: byte 0 is the header length, the header starts at byte 1;
         // flip a bit of the sequence field.
         record[1 + 6] ^= 0x01;
-        assertFalse(CorrectnessPayload.decode(RecordFormat.AVRO.header(record)).crcValid());
+        assertFalse(CorrectnessPayload.decode(RecordValues.header(DatasetFormat.AVRO, record)).crcValid());
     }
 
-    private static RowGenerator datasetRows(RecordFormat format) {
+    private static EncodedRecordGenerator datasetRows(DatasetFormat format) {
         DatasetSpec spec = new DatasetSpec();
         spec.preset = "orders";
         spec.format = format;
-        return new DatasetGenerator(DatasetResolver.resolve(spec)).newRowGenerator("producer-0", 0);
+        return new DatasetGenerator(DatasetResolver.resolve(spec)).newEncodedGenerator("producer-0", 0);
     }
 }

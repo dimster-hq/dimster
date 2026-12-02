@@ -70,7 +70,7 @@ public final class CorrectnessPayload {
     /**
      * Encode a standalone correctness header (22 bytes, or 26 with a CRC): the
      * {@code _dimster} field of each correctness record, which precedes the
-     * dataset's columns.
+     * dataset's fields.
      */
     public static byte[] header(int producerId, long sequence, long timestampMs, boolean includeCrc) {
         byte[] header = new byte[includeCrc ? HEADER_WITH_CRC_SIZE : HEADER_SIZE];

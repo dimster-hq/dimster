@@ -66,9 +66,10 @@ Initial public release.
 - Live modification can restart a random subset of producers with `--restart-producers <N>`.
 - Correctness `CONCURRENT` tests can restart dynamically assigned consumers with deterministic per-test-point selection via `consumerRestartSeed`.
 - Correctness results record cumulative loss, duplicate, out-of-order, and CRC counter arrays at the configured sample interval. Correctness charts and `dimster compare --directory` render complete duplicate, out-of-order, and CRC time series alongside aggregate violation bars. Message loss remains a final aggregate because intermediate missing-message counts represent lag.
-- Generated datasets: the `dataset` workload field (and scenario dimension) makes producers send schema-encoded rows (Avro or JSON) from a preset (`clicks`, `orders`, `taxi`) or inline column definitions, with configurable cardinality, Zipf skew, null rates and clustering, and realistic names, addresses, emails, URLs and text. See docs/concepts/data-generation.md.
-- `BYTES` dataset columns: opaque values with a configurable length, random fraction (`randomRatio`) and cardinality.
-- The `KEY_COLUMN` message distributor, which keys records by a dataset column.
+- Generated datasets: the `dataset` workload field (and scenario dimension) makes producers send schema-encoded rows (Avro or JSON) from a preset (`clicks`, `orders`, `taxi`, `wide50`) or inline field definitions, with configurable cardinality, Zipf skew, null rates and clustering, and realistic names, addresses, emails, URLs and text. See docs/concepts/data-generation.md.
+- Consumers of AVRO and JSON datasets decode each record into a row, as an application would; set `dimster.decode: false` in the consumer config to only read the header.
+- `BYTES` dataset fields: opaque values with a configurable length, random fraction (`randomRatio`) and cardinality.
+- The `KEY_FIELD` message distributor, which keys records by a dataset field.
 - `engineConfig.printContents`, which adds each record's key and readable contents to the printed message lines.
 - Measured byte rates in results (`publishBytesRate`, `consumeBytesRate`, `avgRecordBytes`); charts and `dimster csv` use them when present.
 - Prometheus snapshots: the `metricsOutput` env setting (and `--metrics-output` on `run`, `explore`, `correctness`, `drain-backlog`, `resume`, `reattach` and `results`) chooses which metrics to save after a run: `html` (the existing dashboard pages), `snapshot` (raw samples of every metric the dashboards use, for the run window only, in `prometheus-snapshot/`), both, or none. Defaults to `html`.

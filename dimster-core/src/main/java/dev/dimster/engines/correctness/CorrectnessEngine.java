@@ -208,7 +208,7 @@ public class CorrectnessEngine extends BaseEngine implements ModificationTarget 
         }
 
         // The correctness fields form each record's _dimster header, ahead of
-        // the dataset's columns, so records are larger than messageSize by
+        // the dataset's fields, so records are larger than messageSize by
         // the header's extra bytes.
         var workAssignment = new ProducerWorkAssignment(
                 point.producerRate(), point.messageDistributor(),

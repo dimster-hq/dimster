@@ -14,7 +14,7 @@ runConfig:
 baseWorkload:
   topics: 1
   partitionsPerTopic: 1
-  messageDistributor: KEY_COLUMN
+  messageDistributor: KEY_FIELD
   consumerType: CONSUMER_GROUP
   consumerGroupsPerTopic: 1
   consumersPerGroup: 1
@@ -23,7 +23,7 @@ baseWorkload:
   dataset:
     preset: clicks
     format: AVRO
-    keyColumn: user_id
-    columns:
+    keyField: user_id
+    fields:
       user_id:
         distribution: UNIFORM

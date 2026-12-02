@@ -45,7 +45,7 @@ public class KafkaProducerWrapper implements AutoCloseable, KafkaMetricsSource {
 
     private static final Logger log = LoggerFactory.getLogger(KafkaProducerWrapper.class);
 
-    private final RawProducer<String, byte[]> producer;
+    private final RawProducer<String, Object> producer;
     private final String topic;
     private final String name;
     private final int producerIdx;
@@ -67,7 +67,7 @@ public class KafkaProducerWrapper implements AutoCloseable, KafkaMetricsSource {
      *                          empty array means no pinning
      * @param transactional     whether the producer was configured with a transactional.id
      */
-    public KafkaProducerWrapper(RawProducer<String, byte[]> producer, String topic, String name,
+    public KafkaProducerWrapper(RawProducer<String, Object> producer, String topic, String name,
                                 int producerIdx, int[] pinnedPartitions, boolean transactional) {
         this.producer = producer;
         this.topic = topic;
@@ -122,7 +122,7 @@ public class KafkaProducerWrapper implements AutoCloseable, KafkaMetricsSource {
      */
     public record SendResult(String topicPartition, int partition, long offset, long timestamp) {}
 
-    public CompletableFuture<SendResult> sendAsync(String key, byte[] payload) {
+    public CompletableFuture<SendResult> sendAsync(String key, Object payload) {
         return sendAsync(key, null, payload);
     }
 
@@ -131,7 +131,7 @@ public class KafkaProducerWrapper implements AutoCloseable, KafkaMetricsSource {
      * round-robin > Kafka's partitioner. See class javadoc for the full
      * contract.
      */
-    public CompletableFuture<SendResult> sendAsync(String key, Integer partitionOverride, byte[] payload) {
+    public CompletableFuture<SendResult> sendAsync(String key, Integer partitionOverride, Object payload) {
         Integer partition = resolvePartition(partitionOverride);
         var record = partition != null
                 ? new ProducerRecord<>(topic, partition, key, payload)
@@ -159,7 +159,7 @@ public class KafkaProducerWrapper implements AutoCloseable, KafkaMetricsSource {
      * {@link CompletableFuture} chain, {@link SendResult}, and eager
      * {@code topic + ":" + partition} string allocations.
      */
-    public void sendAsync(String key, Integer partitionOverride, byte[] payload, Callback callback) {
+    public void sendAsync(String key, Integer partitionOverride, Object payload, Callback callback) {
         Integer partition = resolvePartition(partitionOverride);
         var record = partition != null
                 ? new ProducerRecord<>(topic, partition, key, payload)

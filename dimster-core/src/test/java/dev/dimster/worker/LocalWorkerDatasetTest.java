@@ -1,5 +1,9 @@
 package dev.dimster.worker;
 
+import dev.dimster.datagen.RecordValues;
+import dev.dimster.datagen.spec.DatasetResolver;
+import dev.dimster.datagen.spec.DatasetSpec;
+import dev.dimster.datagen.spec.ResolvedDataset;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
@@ -20,10 +24,7 @@ import java.util.concurrent.TimeUnit;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.dimster.MessageType;
-import dev.dimster.datagen.DatasetResolver;
-import dev.dimster.datagen.DatasetSpec;
-import dev.dimster.datagen.RecordFormat;
-import dev.dimster.datagen.ResolvedDataset;
+import dev.dimster.datagen.spec.DatasetFormat;
 import dev.dimster.engines.correctness.CorrectnessConfig;
 import dev.dimster.engines.correctness.CorrectnessPayload;
 import dev.dimster.kafka.KafkaProducerWrapper;
@@ -41,7 +42,7 @@ import org.junit.Test;
 /**
  * Drives LocalWorker's real producer loop against a recording fake producer
  * to check what reaches Kafka: generated records with the right header, keys
- * from the key column, correctness headers, probes, and the payload dataset
+ * from the key field, correctness headers, probes, and the payload dataset
  * that workloads without a dataset use.
  */
 public class LocalWorkerDatasetTest {
@@ -59,20 +60,20 @@ public class LocalWorkerDatasetTest {
     }
 
     @Test
-    public void datasetRecordsCarryANormalHeaderAndTheKeyColumnAsKey() throws Exception {
-        worker.setDataset(dataset(RecordFormat.JSON, "user_id"));
+    public void datasetRecordsCarryANormalHeaderAndTheKeyFieldAsKey() throws Exception {
+        worker.setDataset(dataset(DatasetFormat.JSON, "user_id"));
         addProducer();
         worker.startLoad(new ProducerWorkAssignment(20_000,
-                MessageDistributorType.KEY_COLUMN, 1, 1.0));
+                MessageDistributorType.KEY_FIELD, 1, 1.0));
         assertTrue(raw.enough.await(5, TimeUnit.SECONDS));
 
-        for (ProducerRecord<String, byte[]> record : raw.snapshot()) {
-            JsonNode row = JSON.readTree(record.value());
+        for (ProducerRecord<String, Object> record : raw.snapshot()) {
+            JsonNode row = JSON.readTree((byte[]) record.value());
             assertEquals("00", row.get("_dimster").asText());
             assertEquals(row.get("user_id").asText(), record.key());
         }
         // SEQUENCE values encode the producer's index within its topic (3).
-        long eventId = JSON.readTree(raw.snapshot().get(0).value()).get("event_id").asLong();
+        long eventId = JSON.readTree((byte[]) raw.snapshot().get(0).value()).get("event_id").asLong();
         assertEquals(3L, eventId >>> 40);
     }
 
@@ -81,16 +82,16 @@ public class LocalWorkerDatasetTest {
         CorrectnessConfig config = new CorrectnessConfig();
         config.enableCrc = true;
         worker.enableCorrectness(config);
-        worker.setDataset(dataset(RecordFormat.AVRO, null));
+        worker.setDataset(dataset(DatasetFormat.AVRO, null));
         addProducer();
         worker.startLoad(new ProducerWorkAssignment(20_000,
                 MessageDistributorType.NO_KEY, 1, 1.0));
         assertTrue(raw.enough.await(5, TimeUnit.SECONDS));
 
         long expected = 0;
-        for (ProducerRecord<String, byte[]> record : raw.snapshot()) {
-            assertEquals(MessageType.CORRECTNESS, RecordFormat.AVRO.typeOf(record.value()));
-            var decoded = CorrectnessPayload.decode(RecordFormat.AVRO.header(record.value()));
+        for (ProducerRecord<String, Object> record : raw.snapshot()) {
+            assertEquals(MessageType.CORRECTNESS, RecordValues.typeOf(DatasetFormat.AVRO, record.value()));
+            var decoded = CorrectnessPayload.decode(RecordValues.header(DatasetFormat.AVRO, record.value()));
             assertEquals(expected++, decoded.sequence());
             assertTrue(decoded.crcValid());
         }
@@ -98,12 +99,13 @@ public class LocalWorkerDatasetTest {
 
     @Test
     public void probesAreGeneratedRowsWithAProbeHeader() throws Exception {
-        worker.setDataset(dataset(RecordFormat.AVRO, null));
+        worker.setDataset(dataset(DatasetFormat.AVRO, null));
         addProducer();
         worker.probeProducers();
-        byte[] probe = raw.snapshot().get(0).value();
-        assertEquals(MessageType.PROBE, RecordFormat.AVRO.typeOf(probe));
-        assertTrue("a full row follows the header", probe.length > 50);
+        // AVRO records are sent encoded.
+        byte[] probe = (byte[]) raw.snapshot().get(0).value();
+        assertEquals(MessageType.PROBE, RecordValues.typeOf(DatasetFormat.AVRO, probe));
+        assertTrue("a full record follows the header", probe.length > 50);
     }
 
     @Test
@@ -115,8 +117,8 @@ public class LocalWorkerDatasetTest {
         assertTrue(raw.enough.await(5, TimeUnit.SECONDS));
 
         Set<String> distinct = new HashSet<>();
-        for (ProducerRecord<String, byte[]> record : raw.snapshot()) {
-            byte[] value = record.value();
+        for (ProducerRecord<String, Object> record : raw.snapshot()) {
+            byte[] value = (byte[]) record.value();
             assertEquals(100, value.length);
             assertEquals(MessageType.NORMAL, value[0]);
             // round(99 * 0.5) = 50 random bytes, then 49 zeros.
@@ -126,8 +128,9 @@ public class LocalWorkerDatasetTest {
         assertTrue("at most the 10 pooled payloads: " + distinct.size(), distinct.size() <= 10);
 
         worker.probeProducers();
-        byte[] probe = raw.snapshot().get(raw.snapshot().size() - 1).value();
-        assertEquals(MessageType.PROBE, RecordFormat.RAW.typeOf(probe));
+        var sent = raw.snapshot();
+        byte[] probe = (byte[]) sent.get(sent.size() - 1).value();
+        assertEquals(MessageType.PROBE, RecordValues.typeOf(DatasetFormat.RAW, probe));
         assertEquals(100, probe.length);
     }
 
@@ -142,11 +145,11 @@ public class LocalWorkerDatasetTest {
         worker.startLoad(new ProducerWorkAssignment(20_000, MessageDistributorType.NO_KEY, 1, 1.0));
         assertTrue(raw.enough.await(5, TimeUnit.SECONDS));
 
-        for (ProducerRecord<String, byte[]> record : raw.snapshot()) {
-            byte[] value = record.value();
+        for (ProducerRecord<String, Object> record : raw.snapshot()) {
+            byte[] value = (byte[]) record.value();
             // The correctness header precedes the payload rather than overwriting it.
             assertEquals(CorrectnessPayload.HEADER_SIZE + file.length, value.length);
-            assertTrue(CorrectnessPayload.decode(RecordFormat.RAW.header(value)).producerId() >= 0);
+            assertTrue(CorrectnessPayload.decode(RecordValues.header(DatasetFormat.RAW, value)).producerId() >= 0);
             assertArrayEquals(file, Arrays.copyOfRange(value, CorrectnessPayload.HEADER_SIZE, value.length));
         }
     }
@@ -163,29 +166,29 @@ public class LocalWorkerDatasetTest {
         f.set(worker, new ArrayList<>(List.of(wrapper)));
     }
 
-    private static ResolvedDataset dataset(RecordFormat format, String keyColumn) {
+    private static ResolvedDataset dataset(DatasetFormat format, String keyField) {
         DatasetSpec spec = new DatasetSpec();
         spec.preset = "clicks";
         spec.format = format;
-        spec.keyColumn = keyColumn;
+        spec.keyField = keyField;
         return DatasetResolver.resolve(spec);
     }
 
     /** Records every sent record; never completes sends (no broker). */
-    private static class RecordingProducer implements RawProducer<String, byte[]> {
-        private final List<ProducerRecord<String, byte[]>> records = new CopyOnWriteArrayList<>();
+    private static class RecordingProducer implements RawProducer<String, Object> {
+        private final List<ProducerRecord<String, Object>> records = new CopyOnWriteArrayList<>();
         final CountDownLatch enough;
 
         RecordingProducer(int wanted) {
             this.enough = new CountDownLatch(wanted);
         }
 
-        List<ProducerRecord<String, byte[]>> snapshot() {
+        List<ProducerRecord<String, Object>> snapshot() {
             return new ArrayList<>(records);
         }
 
         @Override
-        public Future<RecordMetadata> send(ProducerRecord<String, byte[]> record, Callback callback) {
+        public Future<RecordMetadata> send(ProducerRecord<String, Object> record, Callback callback) {
             records.add(record);
             enough.countDown();
             return new CompletableFuture<>();

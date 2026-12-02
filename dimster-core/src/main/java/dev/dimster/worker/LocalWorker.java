@@ -2,7 +2,6 @@ package dev.dimster.worker;
 
 import java.io.File;
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -32,10 +31,11 @@ import dev.dimster.availability.AvailabilityRecorder;
 import dev.dimster.availability.AvailabilityResult;
 import dev.dimster.availability.ProbeAssignment;
 import dev.dimster.datagen.DatasetGenerator;
-import dev.dimster.datagen.RecordFormat;
+import dev.dimster.datagen.RecordGenerator;
 import dev.dimster.datagen.RecordPrinter;
-import dev.dimster.datagen.ResolvedDataset;
-import dev.dimster.datagen.RowGenerator;
+import dev.dimster.datagen.RecordValues;
+import dev.dimster.datagen.spec.DatasetFormat;
+import dev.dimster.datagen.spec.ResolvedDataset;
 import dev.dimster.engines.correctness.CorrectnessConfig;
 import dev.dimster.engines.correctness.CorrectnessPayload;
 import dev.dimster.engines.correctness.CorrectnessResult;
@@ -51,22 +51,25 @@ import dev.dimster.kafka.KafkaMetricsSource;
 import dev.dimster.kafka.KafkaProducerWrapper;
 import dev.dimster.kafka.KafkaShareConsumerWrapper;
 import dev.dimster.kafka.NoOpDeserializer;
+import dev.dimster.kafka.serde.DatasetSerde;
 import dev.dimster.metrics.PrometheusEndpoint;
 import dev.dimster.metrics.ShareGroupLagMonitor;
 import dev.dimster.stats.StatsCollector;
+import dev.dimster.kafka.serde.DatasetDeserializer;
 
 import dev.dimster.utils.HostUtil;
 import dev.dimster.utils.ScheduledRateLimiter;
 import dev.dimster.utils.UniformRateLimiter;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.ByteBufferDeserializer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import dev.dimster.utils.Timer;
-import dev.dimster.utils.distributor.KeyColumnDistributor;
 import dev.dimster.utils.distributor.MessageDistributor;
 import dev.dimster.worker.commands.ClientHealth;
 import dev.dimster.worker.commands.ClientStatus;
@@ -77,6 +80,7 @@ import dev.dimster.worker.commands.ProducerWorkAssignment;
 import dev.dimster.worker.topology.ConsumerSet;
 import dev.dimster.worker.topology.VirtualConsumer;
 import dev.dimster.worker.topology.VirtualProducer;
+import dev.dimster.utils.distributor.KeyFieldDistributor;
 
 public class LocalWorker implements Worker {
 
@@ -185,7 +189,7 @@ public class LocalWorker implements Worker {
     // Layout of the record values consumers receive: RAW for the payload
     // pool, else the dataset's format. Set by setDataset before consumers
     // are created, and given to each consumer wrapper.
-    private volatile RecordFormat recordFormat = RecordFormat.RAW;
+    private volatile DatasetFormat recordFormat = DatasetFormat.RAW;
 
     // Consumer set kept for the recreation loop: when a consumer fails we re-instantiate
     // it from its VirtualConsumer entry (preserving its name, group, and static partitions).
@@ -227,6 +231,7 @@ public class LocalWorker implements Worker {
 
         var producerProps = kafkaConfig.producerProperties();
         printProperties("Producer", producerProps);
+        producerProps = withDatasetSerde(producerProps, true);
 
         boolean transactional = kafkaConfig.transactionsEnabled();
         // Hostname is shared with PrometheusEndpoint's host="..." label so that
@@ -244,7 +249,7 @@ public class LocalWorker implements Worker {
                     : producerProps;
             // Concrete kafka-clients producer is built by the SPI factory bound at startup
             // (KafkaSpi.factory() does the ServiceLoader lookup once and caches it).
-            var kafkaProducer = KafkaSpi.factory().<String, byte[]>newProducer(perProducerProps);
+            var kafkaProducer = KafkaSpi.factory().<String, Object>newProducer(perProducerProps);
             var wrapper = new KafkaProducerWrapper(kafkaProducer, vp.topic(), vp.name(),
                     vp.producerIdx(), vp.pinnedPartitions(), transactional);
             initTransactionsTimed(wrapper, perProducerProps);
@@ -346,6 +351,30 @@ public class LocalWorker implements Worker {
         metricsEndpoint.setKafkaMetricsSources(sources);
     }
 
+    /**
+     * A copy of {@code base} with what the current dataset's format needs.
+     * Consumers of AVRO and JSON datasets that decode
+     * ({@link DatasetSerde#DECODE_CONFIG}) get the {@link DatasetDeserializer}
+     * and the dataset, unless they read a Flink job's output, whose records
+     * have the SQL's schema rather than the dataset's: those only read the
+     * header. Everything else keeps the byte-array serde.
+     */
+    private Properties withDatasetSerde(Properties base, boolean producer) {
+        Properties props = new Properties();
+        props.putAll(base);
+        DatasetGenerator generator = datasetGenerator;
+        if (generator == null) {
+            return props;
+        }
+        ResolvedDataset dataset = generator.dataset();
+        if (!producer && (dataset.format() == DatasetFormat.AVRO || dataset.format() == DatasetFormat.JSON)
+                && DatasetSerde.decode(base) && !consumedThroughFlink) {
+            props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, DatasetDeserializer.class.getName());
+            props.put(DatasetSerde.DATASET_CONFIG, dataset);
+        }
+        return props;
+    }
+
     private void printProperties(String who, Properties props) {
         var output = props.entrySet().stream()
                 .map(e -> e.getKey() + "=" + e.getValue())
@@ -410,7 +439,7 @@ public class LocalWorker implements Worker {
         // (see BaseEngine.run), so there is no race with the per-producer
         // runProducer threads that drive the actual workload.
         producers.forEach(producer -> {
-            byte[] probePayload = dataset.newRowGenerator(producer.clientName(), producer.producerIdx())
+            Object probePayload = dataset.newRecordGenerator(producer.clientName(), producer.producerIdx())
                     .next(PROBE_HEADER);
             if (producer.isTransactional()) {
                 producer.beginTransaction();
@@ -443,9 +472,9 @@ public class LocalWorker implements Worker {
                         k -> new java.util.concurrent.atomic.AtomicLong(0))
                 : null;
 
-        // Every record is a generated row; KEY_COLUMN takes the key from it.
-        RowGenerator rowGen = requireDataset().newRowGenerator(producer.clientName(), producer.producerIdx());
-        boolean keyFromRow = messageDistributor instanceof KeyColumnDistributor;
+        // Every record is a generated row; KEY_FIELD takes the key from it.
+        RecordGenerator rowGen = requireDataset().newRecordGenerator(producer.clientName(), producer.producerIdx());
+        boolean keyFromRow = messageDistributor instanceof KeyFieldDistributor;
 
         // Transaction state: when transactional, group sends into batches and
         // call commitTransaction when EITHER trigger fires (OR semantics):
@@ -497,7 +526,7 @@ public class LocalWorker implements Worker {
                     seq = -1;
                     header = NORMAL_HEADER;
                 }
-                byte[] payloadData = rowGen.next(header);
+                Object payloadData = rowGen.next(header);
 
                 ScheduledRateLimiter schedule = scheduledRateLimiter;
                 final long intendedSendTime = schedule != null ? schedule.acquire() : rateLimiter.acquire();
@@ -523,13 +552,13 @@ public class LocalWorker implements Worker {
                 }
 
                 // The record key is either generated from the MessageDistributor itself,
-                // or from the row itself. When MessageDistributor is KEY_COLUMN the key
-                // is taken from the key column of the row, else it is generated by
-                // the non-KEY_COLUMN MessageDistributor to satisfy the specified distribution.
+                // or from the row itself. When MessageDistributor is KEY_FIELD the key
+                // is taken from the key field of the row, else it is generated by
+                // the non-KEY_FIELD MessageDistributor to satisfy the specified distribution.
                 MessageDistributor.Target target = messageDistributor.next();
                 String key = keyFromRow ? rowGen.key() : target.key();
 
-                final int pSize = payloadData.length;
+                final int pSize = RecordValues.sizeOf(payloadData);
                 final boolean print = printMessages;
                 if (!print && checker == null) {
                     // Hot path: direct Kafka Callback avoids allocating a 3-stage
@@ -968,8 +997,8 @@ public class LocalWorker implements Worker {
         this.datasetGenerator = new DatasetGenerator(dataset);
         this.recordFormat = dataset.format();
         updateRecordPrinter();
-        log.info("Dataset: preset={} format={} columns={} keyColumn={}",
-                dataset.preset(), dataset.format(), dataset.columns().size(), dataset.keyColumn());
+        log.info("Dataset: preset={} format={} fields={} keyField={}",
+                dataset.preset(), dataset.format(), dataset.fields().size(), dataset.keyField());
     }
 
     @Override
@@ -1051,7 +1080,7 @@ public class LocalWorker implements Worker {
         if (kafkaConfig == null) {
             throw new IOException("addProducers: setKafkaConfig must be called first");
         }
-        var producerProps = kafkaConfig.producerProperties();
+        var producerProps = withDatasetSerde(kafkaConfig.producerProperties(), true);
         boolean transactional = kafkaConfig.transactionsEnabled();
         String hostname = transactional ? HostUtil.hostname() : null;
 
@@ -1062,7 +1091,7 @@ public class LocalWorker implements Worker {
             // Defence-in-depth: if a prior remove left this name flagged stopped,
             // clear it here so the replacement runProducer task starts cleanly.
             stopFlagFor(vp.name()).set(false);
-            var kafkaProducer = KafkaSpi.factory().<String, byte[]>newProducer(perProducerProps);
+            var kafkaProducer = KafkaSpi.factory().<String, Object>newProducer(perProducerProps);
             var wrapper = new KafkaProducerWrapper(kafkaProducer, vp.topic(), vp.name(),
                     vp.producerIdx(), vp.pinnedPartitions(), transactional);
             initTransactionsTimed(wrapper, perProducerProps);
@@ -1358,7 +1387,7 @@ public class LocalWorker implements Worker {
             KafkaSpi.requireShareGroups(
                     "Consumer at index " + index + " (group=" + vc.consumerGroup() + ", topic=" + vc.topic() + ")");
 
-            var consumerProps = kafkaConfig.shareConsumerProperties();
+            var consumerProps = withDatasetSerde(kafkaConfig.shareConsumerProperties(), false);
             var clientProps = new Properties();
             clientProps.put(ConsumerConfig.GROUP_ID_CONFIG, vc.consumerGroup());
             clientProps.put(ConsumerConfig.REQUEST_TIMEOUT_MS_CONFIG, 120_000);
@@ -1372,20 +1401,24 @@ public class LocalWorker implements Worker {
                 allProps.put(k, v);
             });
 
-            // Zero-copy ByteBuffer values avoid a per-record byte[] copy in ByteArrayDeserializer;
-            // skip UTF-8 key deserialization completely unless message printing is enabled.
-            clientProps.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteBufferDeserializer.class.getName());
+            // Upgrade default ByteArrayDeserializer to zero-copy ByteBufferDeserializer
+            // (preserving DatasetDeserializer when decoding AVRO/JSON rows); skip UTF-8
+            // key deserialization completely unless message printing is enabled.
+            if (ByteArrayDeserializer.class.getName().equals(
+                    clientProps.get(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG))) {
+                clientProps.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteBufferDeserializer.class.getName());
+            }
             if (!printMessages && !printContents) {
                 clientProps.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, NoOpDeserializer.class.getName());
             }
 
-            var kafkaConsumer = KafkaSpi.factory().<String, ByteBuffer>newShareConsumer(clientProps);
+            var kafkaConsumer = KafkaSpi.factory().<String, Object>newShareConsumer(clientProps);
             return new KafkaShareConsumerWrapper(kafkaConsumer, allProps, consumerCallback, vc.topic(),
                     vc.name(),
                     consumerSet.consumerProcMsMin(), consumerSet.consumerProcMsMax(), consumerSet.consumerProcParallelism(),
                     printMessages, consumerRecordPrinter, recordFormat, consumedThroughFlink);
         } else {
-            var consumerProps = kafkaConfig.classicConsumerProperties();
+            var consumerProps = withDatasetSerde(kafkaConfig.classicConsumerProperties(), false);
             var clientProps = new Properties();
             clientProps.put(ConsumerConfig.GROUP_ID_CONFIG, vc.consumerGroup());
             clientProps.put(ConsumerConfig.REQUEST_TIMEOUT_MS_CONFIG, 120_000);
@@ -1399,7 +1432,10 @@ public class LocalWorker implements Worker {
                 allProps.put(k, v);
             });
 
-            clientProps.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteBufferDeserializer.class.getName());
+            if (ByteArrayDeserializer.class.getName().equals(
+                    clientProps.get(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG))) {
+                clientProps.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteBufferDeserializer.class.getName());
+            }
             if (!printMessages && !printContents) {
                 clientProps.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, NoOpDeserializer.class.getName());
             }
@@ -1410,7 +1446,7 @@ public class LocalWorker implements Worker {
                     ? null
                     : vc.staticPartitions();
 
-            var kafkaConsumer = KafkaSpi.factory().<String, ByteBuffer>newConsumer(clientProps);
+            var kafkaConsumer = KafkaSpi.factory().<String, Object>newConsumer(clientProps);
             return new KafkaConsumerWrapper(kafkaConsumer, allProps, consumerCallback, vc.topic(),
                     vc.name(),
                     consumerSet.consumerProcMsMin(), consumerSet.consumerProcMsMax(), consumerSet.consumerProcParallelism(),

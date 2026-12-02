@@ -1,6 +1,5 @@
 package dev.dimster.kafka;
 
-import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -18,8 +17,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import dev.dimster.ConsumerProcMode;
 import dev.dimster.MessageType;
-import dev.dimster.datagen.RecordFormat;
 import dev.dimster.datagen.RecordPrinter;
+import dev.dimster.datagen.RecordValues;
+import dev.dimster.datagen.spec.DatasetFormat;
 import dev.dimster.flink.FlinkEmitTime;
 import dev.dimster.spi.kafka.RawConsumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
@@ -39,10 +39,11 @@ import org.slf4j.LoggerFactory;
  * Runs a classic Kafka consumer and translates its polling, commit, and
  * rebalance activity into Dimster's callback and metrics abstractions.
  *
- * <p>Consumes zero-copy {@link ByteBuffer} values (via Kafka's
- * {@code ByteBufferDeserializer}) and uses a single-pass per-partition fast path
- * when simulated processing time is disabled ({@code procMsMax == 0}) to avoid
- * per-record copies, list resizing, and commit-offset map churn.
+ * <p>Consumes {@code Object} record values (zero-copy {@code ByteBuffer}s for
+ * undecoded byte formats or {@code DatasetRow}s when decoding/reading typed
+ * topics) and uses a single-pass per-partition fast path when simulated
+ * processing time is disabled ({@code procMsMax == 0}) to avoid per-record
+ * copies, list resizing, and commit-offset map churn.
  */
 public class KafkaConsumerWrapper implements AutoCloseable, OffsetCommitCallback,
         ConsumerRebalanceListener, KafkaMetricsSource {
@@ -56,7 +57,7 @@ public class KafkaConsumerWrapper implements AutoCloseable, OffsetCommitCallback
     // SPI handle to the underlying kafka-clients consumer. The concrete impl is
     // chosen at startup via ServiceLoader (see KafkaClientFactory) and bound to
     // whichever Kafka version this dimster build was compiled against.
-    private final RawConsumer<String, ByteBuffer> consumer;
+    private final RawConsumer<String, Object> consumer;
     private final ConsumerCallback callback;
     private final String name;
     private final ExecutorService executor;
@@ -90,7 +91,7 @@ public class KafkaConsumerWrapper implements AutoCloseable, OffsetCommitCallback
     private final RecordPrinter recordPrinter;
     /** Layout of the consumed values (RAW for the payload dataset, else the
      *  dataset's format), used to find each record's message type. */
-    private final RecordFormat recordFormat;
+    private final DatasetFormat recordFormat;
     /** When true, inspect record headers for Flink emit-time stamps; skipped on non-Flink runs. */
     private final boolean checkFlinkEmitTime;
 
@@ -100,7 +101,7 @@ public class KafkaConsumerWrapper implements AutoCloseable, OffsetCommitCallback
     private final Map<TopicPartition, Long> lastCommittedOffsets;
     private volatile int queueCapacityThreshold; // soft cap on continuous mode queue capacity
 
-    public KafkaConsumerWrapper(RawConsumer<String, ByteBuffer> consumer,
+    public KafkaConsumerWrapper(RawConsumer<String, Object> consumer,
                                 Properties consumerConfig,
                                 ConsumerCallback callback,
                                 String topic,
@@ -111,7 +112,7 @@ public class KafkaConsumerWrapper implements AutoCloseable, OffsetCommitCallback
                                 List<TopicPartition> staticPartitions,
                                 boolean printMessages,
                                 RecordPrinter recordPrinter,
-                                RecordFormat recordFormat,
+                                DatasetFormat recordFormat,
                                 ConsumerProcMode procMode,
                                 int procCapacity) {
         this(consumer, consumerConfig, callback, topic, name, procMsMin, procMsMax,
@@ -119,7 +120,7 @@ public class KafkaConsumerWrapper implements AutoCloseable, OffsetCommitCallback
                 procMode, procCapacity, true);
     }
 
-    public KafkaConsumerWrapper(RawConsumer<String, ByteBuffer> consumer,
+    public KafkaConsumerWrapper(RawConsumer<String, Object> consumer,
                                 Properties consumerConfig,
                                 ConsumerCallback callback,
                                 String topic,
@@ -130,7 +131,7 @@ public class KafkaConsumerWrapper implements AutoCloseable, OffsetCommitCallback
                                 List<TopicPartition> staticPartitions,
                                 boolean printMessages,
                                 RecordPrinter recordPrinter,
-                                RecordFormat recordFormat,
+                                DatasetFormat recordFormat,
                                 ConsumerProcMode procMode,
                                 int procCapacity,
                                 boolean checkFlinkEmitTime) {
@@ -226,7 +227,7 @@ public class KafkaConsumerWrapper implements AutoCloseable, OffsetCommitCallback
         try {
             while (!closing.get()) {
                 try {
-                    ConsumerRecords<String, ByteBuffer> records = consumer.poll(pollTimeout);
+                    ConsumerRecords<String, Object> records = consumer.poll(pollTimeout);
                     if (closing.get()) return;
 
                     running = true;
@@ -288,10 +289,10 @@ public class KafkaConsumerWrapper implements AutoCloseable, OffsetCommitCallback
         }
     }
 
-    private void processBlockingFastPath(ConsumerRecords<String, ByteBuffer> records, Instant deliveryTime) {
+    private void processBlockingFastPath(ConsumerRecords<String, Object> records, Instant deliveryTime) {
         boolean debugReceive = printMessages && log.isDebugEnabled();
         for (TopicPartition tp : records.partitions()) {
-            List<ConsumerRecord<String, ByteBuffer>> partRecords = records.records(tp);
+            List<ConsumerRecord<String, Object>> partRecords = records.records(tp);
             int size = partRecords.size();
             if (size == 0) {
                 continue;
@@ -301,7 +302,7 @@ public class KafkaConsumerWrapper implements AutoCloseable, OffsetCommitCallback
                         recordFormat, deliveryTime, checkFlinkEmitTime);
             } else {
                 for (int i = 0; i < size; i++) {
-                    ConsumerRecord<String, ByteBuffer> record = partRecords.get(i);
+                    ConsumerRecord<String, Object> record = partRecords.get(i);
                     if (debugReceive) {
                         log.debug("RECEIVED client={} topic={} partition={} offset={}",
                                 this.name, record.topic(), record.partition(), record.offset());
@@ -310,19 +311,19 @@ public class KafkaConsumerWrapper implements AutoCloseable, OffsetCommitCallback
                     callback.messageReceived(record.value(), recordFormat, tp.topic(),
                             tp.partition(), record.timestamp(), deliveryTime, deliveryTime);
                     if (checkFlinkEmitTime) {
-                        FlinkEmitTime.reportBuffer(callback, record, recordFormat, deliveryTime);
+                        FlinkEmitTime.report(callback, record, recordFormat, deliveryTime);
                     }
                 }
             }
         }
     }
 
-    private void processBlockingWithSimulatedDelay(ConsumerRecords<String, ByteBuffer> records,
+    private void processBlockingWithSimulatedDelay(ConsumerRecords<String, Object> records,
                                                    int recordCount, Instant deliveryTime) {
         boolean debugReceive = printMessages && log.isDebugEnabled();
-        var recordList = new ArrayList<ConsumerRecord<String, ByteBuffer>>(recordCount);
+        var recordList = new ArrayList<ConsumerRecord<String, Object>>(recordCount);
         for (TopicPartition tp : records.partitions()) {
-            List<ConsumerRecord<String, ByteBuffer>> partRecords = records.records(tp);
+            List<ConsumerRecord<String, Object>> partRecords = records.records(tp);
             if (debugReceive) {
                 for (int i = 0, n = partRecords.size(); i < n; i++) {
                     var r = partRecords.get(i);
@@ -348,19 +349,17 @@ public class KafkaConsumerWrapper implements AutoCloseable, OffsetCommitCallback
                             record.partition(), record.timestamp(),
                             deliveryTime, simulatedProcessingStartTime);
                     if (checkFlinkEmitTime) {
-                        FlinkEmitTime.reportBuffer(callback, record, recordFormat, simulatedProcessingStartTime);
+                        FlinkEmitTime.report(callback, record, recordFormat, simulatedProcessingStartTime);
                     }
                 }
         );
     }
 
-    private void logProcessedRecord(ConsumerRecord<String, ByteBuffer> record, Instant processingStartTime) {
+    private void logProcessedRecord(ConsumerRecord<String, Object> record, Instant processingStartTime) {
         long e2eLatencyMs = processingStartTime.toEpochMilli() - record.timestamp();
-        ByteBuffer value = record.value();
-        String msgType = MessageType.nameOf(recordFormat.typeOfBuffer(value));
-        String suffix = recordPrinter != null
-                ? RecordPrinter.logSuffix(recordPrinter, record.key(), RecordFormat.toByteArray(value))
-                : "";
+        Object value = record.value();
+        String msgType = MessageType.nameOf(RecordValues.typeOf(recordFormat, value));
+        String suffix = RecordPrinter.logSuffix(recordPrinter, record.key(), value);
         log.info("PROCESSED client={} topic={} partition={} offset={} timestamp={} e2eLatencyMs={} type={}{}",
                 this.name, record.topic(), record.partition(),
                 record.offset(), record.timestamp(), e2eLatencyMs, msgType, suffix);
@@ -371,11 +370,11 @@ public class KafkaConsumerWrapper implements AutoCloseable, OffsetCommitCallback
      * offset per partition (Kafka delivers records in ascending offset order per partition).
      */
     private static Map<TopicPartition, OffsetAndMetadata> buildCommitOffsetMap(
-            ConsumerRecords<String, ByteBuffer> records) {
+            ConsumerRecords<String, Object> records) {
         var partitions = records.partitions();
         Map<TopicPartition, OffsetAndMetadata> offsetMap = HashMap.newHashMap(partitions.size());
         for (TopicPartition tp : partitions) {
-            List<ConsumerRecord<String, ByteBuffer>> partRecords = records.records(tp);
+            List<ConsumerRecord<String, Object>> partRecords = records.records(tp);
             if (!partRecords.isEmpty()) {
                 offsetMap.put(tp, new OffsetAndMetadata(partRecords.get(partRecords.size() - 1).offset()));
             }
@@ -399,7 +398,7 @@ public class KafkaConsumerWrapper implements AutoCloseable, OffsetCommitCallback
                     // Step 2: Check capacity before polling
                     if (processingTimeSimulator.getQueueSize() < queueCapacityThreshold) {
                         // Step 3: Poll new records
-                        ConsumerRecords<String, ByteBuffer> records = consumer.poll(pollTimeout);
+                        ConsumerRecords<String, Object> records = consumer.poll(pollTimeout);
                         if (closing.get()) return;
 
                         running = true;
@@ -415,7 +414,7 @@ public class KafkaConsumerWrapper implements AutoCloseable, OffsetCommitCallback
                         // partition so each PartitionOffsetTracker is resolved once per poll.
                         boolean debugReceive = printMessages && log.isDebugEnabled();
                         for (TopicPartition tp : records.partitions()) {
-                            List<ConsumerRecord<String, ByteBuffer>> partRecords = records.records(tp);
+                            List<ConsumerRecord<String, Object>> partRecords = records.records(tp);
                             if (partRecords.isEmpty()) {
                                 continue;
                             }
@@ -499,7 +498,7 @@ public class KafkaConsumerWrapper implements AutoCloseable, OffsetCommitCallback
                 record.partition(), record.timestamp(),
                 cr.deliveryTime(), cr.simulatedStartTime());
         if (checkFlinkEmitTime) {
-            FlinkEmitTime.reportBuffer(callback, record, recordFormat, cr.simulatedStartTime());
+            FlinkEmitTime.report(callback, record, recordFormat, cr.simulatedStartTime());
         }
     }
 

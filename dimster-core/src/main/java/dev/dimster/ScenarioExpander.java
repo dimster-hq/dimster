@@ -1,9 +1,9 @@
 package dev.dimster;
 
 import dev.dimster.datagen.DatasetGenerator;
-import dev.dimster.datagen.DatasetResolver;
-import dev.dimster.datagen.DatasetSpec;
-import dev.dimster.datagen.ResolvedDataset;
+import dev.dimster.datagen.spec.DatasetResolver;
+import dev.dimster.datagen.spec.DatasetSpec;
+import dev.dimster.datagen.spec.ResolvedDataset;
 import dev.dimster.engines.drainbacklog.DrainBacklogConfig;
 import dev.dimster.engines.drainbacklog.DrainBacklogDimensions;
 import dev.dimster.engines.explore.ExploreDimensions;
@@ -72,7 +72,7 @@ public class ScenarioExpander {
             } else {
                 sb.append(", dataset=").append(dataset.preset() != null ? dataset.preset() : "custom")
                   .append("/").append(dataset.format())
-                  .append(" (").append(dataset.columns().size()).append(" columns)");
+                  .append(" (").append(dataset.fields().size()).append(" fields)");
             }
             sb.append(", messageDistributor=").append(messageDistributor);
             if (producerRateSchedule != null) {
@@ -309,7 +309,10 @@ public class ScenarioExpander {
         List<Double> rate = resolveDouble(scenario.producerRate, base.producerRate);
         List<ProducerRateSchedule> rateSchedule = resolveNullable(
                 scenario.producerRateSchedule, base.producerRateSchedule);
-        List<DatasetSpec> datasets = resolveNullable(scenario.dataset, base.dataset);
+        // A scenario's datasets are merged onto the base dataset, like its kafkaConfig.
+        List<DatasetSpec> datasets = resolveNullable(scenario.dataset == null || base.dataset == null
+                ? scenario.dataset
+                : scenario.dataset.stream().map(base.dataset::mergedWith).toList(), base.dataset);
         List<MessageDistributorType> keyDist = resolve(scenario.messageDistributor, base.messageDistributor);
         List<Double> keyDistSkew = resolveDouble(scenario.messageDistributorSkew, base.messageDistributorSkew);
         List<ConsumerType> consType = resolve(scenario.consumerType, base.consumerType);
@@ -737,9 +740,9 @@ public class ScenarioExpander {
                                           int messageSize, MessageDistributorType distributor,
                                           boolean messageSizeSwept) {
         if (spec == null) {
-            if (distributor == MessageDistributorType.KEY_COLUMN) {
+            if (distributor == MessageDistributorType.KEY_FIELD) {
                 throw new IllegalArgumentException(
-                        "Scenario '%s': messageDistributor KEY_COLUMN requires a dataset with a keyColumn"
+                        "Scenario '%s': messageDistributor KEY_FIELD requires a dataset with a keyField"
                                 .formatted(scenarioName));
             }
             try {
@@ -759,10 +762,10 @@ public class ScenarioExpander {
                     "Scenario '%s': messageSize does not apply when a dataset is set (record sizes follow from the data)"
                             .formatted(scenarioName));
         }
-        boolean keyColumn = dataset.keyColumn() != null;
-        if (keyColumn != (distributor == MessageDistributorType.KEY_COLUMN)) {
+        boolean keyField = dataset.keyField() != null;
+        if (keyField != (distributor == MessageDistributorType.KEY_FIELD)) {
             throw new IllegalArgumentException(
-                    "Scenario '%s': dataset keyColumn and messageDistributor KEY_COLUMN must be used together"
+                    "Scenario '%s': dataset keyField and messageDistributor KEY_FIELD must be used together"
                             .formatted(scenarioName));
         }
         return dataset;

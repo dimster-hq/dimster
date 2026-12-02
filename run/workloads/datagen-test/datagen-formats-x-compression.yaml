@@ -26,7 +26,7 @@ baseWorkload:
   # with more CPU, see docs/getting-started/10-localBeefy-env.md.
   producerRate: 3000
   # Key records by user, so key skew follows the user_id Zipf distribution.
-  messageDistributor: KEY_COLUMN
+  messageDistributor: KEY_FIELD
   kafkaConfig:
     producerConfig:
       acks: all
@@ -37,12 +37,12 @@ scenarios:
   - name: format-x-compression
     label: ["avro-none", "avro-lz4", "avro-zstd", "json-none", "json-lz4", "json-zstd"]
     dataset:
-      - {preset: clicks, format: AVRO, keyColumn: user_id}
-      - {preset: clicks, format: AVRO, keyColumn: user_id}
-      - {preset: clicks, format: AVRO, keyColumn: user_id}
-      - {preset: clicks, format: JSON, keyColumn: user_id}
-      - {preset: clicks, format: JSON, keyColumn: user_id}
-      - {preset: clicks, format: JSON, keyColumn: user_id}
+      - {preset: clicks, format: AVRO, keyField: user_id}
+      - {preset: clicks, format: AVRO, keyField: user_id}
+      - {preset: clicks, format: AVRO, keyField: user_id}
+      - {preset: clicks, format: JSON, keyField: user_id}
+      - {preset: clicks, format: JSON, keyField: user_id}
+      - {preset: clicks, format: JSON, keyField: user_id}
     kafkaConfig:
       producerConfig:
         compression.type: [none, lz4, zstd, none, lz4, zstd]

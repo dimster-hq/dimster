@@ -3,8 +3,8 @@ package dev.dimster.flink;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
-import dev.dimster.datagen.RecordFormat;
-import dev.dimster.datagen.ResolvedDataset;
+import dev.dimster.datagen.spec.DatasetFormat;
+import dev.dimster.datagen.spec.ResolvedDataset;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -23,8 +23,8 @@ import java.util.Properties;
  * shaded, so the modules share no classes and the JSON field names are the
  * contract. Keep the two in step.
  *
- * <p>The source table's columns mirror the dataset's record schema
- * ({@link ResolvedDataset#avroSchema()}) so Flink decodes Dimster's records as
+ * <p>The source table's columns mirror the dataset's fields, in the record
+ * schema's order ({@link ResolvedDataset#avroSchema()}), so Flink decodes Dimster's records as
  * they are: Dimster's Avro is schema-less binary, the same encoding as Flink's
  * {@code avro} format.
  */
@@ -93,26 +93,26 @@ public record FlinkJobSpec(
     }
 
     /**
-     * The dataset's columns as Flink SQL columns, after the {@code _dimster}
+     * The dataset's fields as Flink SQL columns, after the {@code _dimster}
      * header (which the runner adds). Types follow the record encoding:
      * {@code TIMESTAMP} and {@code SEQUENCE} are epoch-millis / counter longs,
      * and in JSON, where Dimster writes bytes as lowercase hex, {@code BYTES}
      * columns are strings (Flink's JSON format would read them as base64).
-     * Nullability follows the column's nullRate, as in the Avro schema.
+     * Nullability follows the field's nullRate, as in the Avro schema.
      */
     public static List<Column> columns(ResolvedDataset dataset) {
-        if (dataset.format() != RecordFormat.AVRO && dataset.format() != RecordFormat.JSON) {
+        if (dataset.format() != DatasetFormat.AVRO && dataset.format() != DatasetFormat.JSON) {
             throw new IllegalArgumentException("Flink needs an AVRO or JSON dataset, not " + dataset.format());
         }
         List<Column> columns = new ArrayList<>();
-        for (ResolvedDataset.Column c : dataset.columns()) {
+        for (ResolvedDataset.Field c : dataset.fields()) {
             String type = switch (c.type()) {
                 case LONG, SEQUENCE, TIMESTAMP -> "BIGINT";
                 case INT -> "INT";
                 case DOUBLE -> "DOUBLE";
                 case BOOLEAN -> "BOOLEAN";
                 case STRING -> "STRING";
-                case BYTES -> dataset.format() == RecordFormat.JSON ? "STRING" : "BYTES";
+                case BYTES -> dataset.format() == DatasetFormat.JSON ? "STRING" : "BYTES";
             };
             columns.add(new Column(c.name(), c.nullable() ? type : type + " NOT NULL"));
         }

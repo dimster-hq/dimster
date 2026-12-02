@@ -2,7 +2,7 @@
 # Skewed users and pages, a few dominant devices and countries, and a
 # frequently-null referrer. About 280 bytes per record as AVRO and 480 as
 # JSON.
-columns:
+fields:
   event_id:    {type: SEQUENCE}
   event_time:  {type: TIMESTAMP, jitterMs: 2000}
   user_id:     {type: LONG, min: 1, max: 99999999, cardinality: 1000000, distribution: ZIPF, skew: 0.9}

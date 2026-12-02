@@ -4,7 +4,6 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 
-import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Collection;
@@ -14,7 +13,7 @@ import java.util.Properties;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import dev.dimster.ConsumerProcMode;
-import dev.dimster.datagen.RecordFormat;
+import dev.dimster.datagen.spec.DatasetFormat;
 import dev.dimster.spi.kafka.RawConsumer;
 import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
@@ -71,7 +70,7 @@ public class KafkaConsumerWrapperRebalanceTest {
         properties.setProperty("dimster.poll.timeout.ms", "1");
         return new KafkaConsumerWrapper(
                 consumer, properties, callback, "topic", "consumer-1",
-                0, 0, 1, staticPartitions, false, null, RecordFormat.RAW,
+                0, 0, 1, staticPartitions, false, null, DatasetFormat.RAW,
                 ConsumerProcMode.BLOCKING, 0);
     }
 
@@ -102,7 +101,7 @@ public class KafkaConsumerWrapperRebalanceTest {
      * Captures subscription/assignment while returning empty polls until the
      * wrapper closes. It models only the stable SPI behavior this test needs.
      */
-    private static final class FakeRawConsumer implements RawConsumer<String, ByteBuffer> {
+    private static final class FakeRawConsumer implements RawConsumer<String, Object> {
         private volatile ConsumerRebalanceListener rebalanceListener;
         private volatile List<TopicPartition> staticAssignment;
 
@@ -117,7 +116,7 @@ public class KafkaConsumerWrapperRebalanceTest {
         }
 
         @Override
-        public ConsumerRecords<String, ByteBuffer> poll(Duration timeout) {
+        public ConsumerRecords<String, Object> poll(Duration timeout) {
             try {
                 Thread.sleep(timeout.toMillis());
             } catch (InterruptedException e) {

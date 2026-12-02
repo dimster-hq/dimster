@@ -3,10 +3,12 @@ package dev.dimster.flink;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
-import dev.dimster.datagen.DatasetResolver;
-import dev.dimster.datagen.DatasetSpec;
-import dev.dimster.datagen.RecordFormat;
-import dev.dimster.datagen.ResolvedDataset;
+import dev.dimster.datagen.TestSpecs;
+import dev.dimster.datagen.spec.DatasetFormat;
+import dev.dimster.datagen.spec.DatasetResolver;
+import dev.dimster.datagen.spec.DatasetSpec;
+import dev.dimster.datagen.spec.FieldSpec;
+import dev.dimster.datagen.spec.ResolvedDataset;
 
 import org.junit.Test;
 
@@ -23,13 +25,6 @@ import static org.junit.Assert.*;
 
 public class FlinkJobSpecTest {
 
-    private static ResolvedDataset dataset(String preset, RecordFormat format) {
-        var spec = new DatasetSpec();
-        spec.preset = preset;
-        spec.format = format;
-        return DatasetResolver.resolve(spec);
-    }
-
     /**
      * The Flink columns must decode the records byte for byte, so they follow
      * the Avro schema Dimster writes: same names, order and nullability.
@@ -37,8 +32,8 @@ public class FlinkJobSpecTest {
     @Test
     public void columnsMirrorTheAvroSchemaOfEveryPreset() throws Exception {
         var mapper = new ObjectMapper();
-        for (String preset : List.of("clicks", "orders", "taxi")) {
-            ResolvedDataset ds = dataset(preset, RecordFormat.AVRO);
+        for (String preset : List.of("clicks", "orders", "taxi", "wide50")) {
+            ResolvedDataset ds = TestSpecs.resolve(preset, DatasetFormat.AVRO);
             JsonNode fields = mapper.readTree(ds.avroSchema()).path("fields");
             List<FlinkJobSpec.Column> columns = FlinkJobSpec.columns(ds);
             assertEquals(preset, fields.size() - 1, columns.size()); // minus _dimster
@@ -66,14 +61,11 @@ public class FlinkJobSpecTest {
 
     @Test
     public void jsonBytesColumnsAreHexStrings() {
-        var spec = new DatasetSpec();
-        spec.format = RecordFormat.JSON;
-        var col = new dev.dimster.datagen.ColumnSpec();
-        col.type = dev.dimster.datagen.ColumnSpec.Type.BYTES;
-        spec.columns = new LinkedHashMap<>(Map.of("blob", col));
+        DatasetSpec spec = TestSpecs.spec(DatasetFormat.JSON,
+                TestSpecs.fields("blob", TestSpecs.field(FieldSpec.Type.BYTES, f -> {})));
         assertEquals(List.of(new FlinkJobSpec.Column("blob", "STRING NOT NULL")),
                 FlinkJobSpec.columns(DatasetResolver.resolve(spec)));
-        spec.format = RecordFormat.AVRO;
+        spec.format = DatasetFormat.AVRO;
         assertEquals(List.of(new FlinkJobSpec.Column("blob", "BYTES NOT NULL")),
                 FlinkJobSpec.columns(DatasetResolver.resolve(spec)));
     }
@@ -97,7 +89,7 @@ public class FlinkJobSpecTest {
         kafka.put("value.deserializer", "y");
         var pipelines = new LinkedHashMap<String, String>();
         pipelines.put("dimster-abc-0000", "dimster-abc-0000-out");
-        FlinkJobSpec spec = FlinkJobSpec.build("dimster-abc", flink, dataset("clicks", RecordFormat.JSON),
+        FlinkJobSpec spec = FlinkJobSpec.build("dimster-abc", flink, TestSpecs.resolve("clicks", DatasetFormat.JSON),
                 pipelines, "dimster-grp-flink-abc", kafka);
 
         JsonNode json = new ObjectMapper().readTree(
@@ -123,7 +115,7 @@ public class FlinkJobSpecTest {
         flink.parallelism = 2;
         flink.sinkParallelism = 4;
         flink.sinkOptions.put("properties.linger.ms", "5");
-        FlinkJobSpec spec = FlinkJobSpec.build("dimster-abc", flink, dataset("clicks", RecordFormat.AVRO),
+        FlinkJobSpec spec = FlinkJobSpec.build("dimster-abc", flink, TestSpecs.resolve("clicks", DatasetFormat.AVRO),
                 new LinkedHashMap<>(java.util.Map.of("t", "t-out")), "g", new Properties());
 
         assertEquals("2", spec.sourceOptions().get("scan.parallelism"));

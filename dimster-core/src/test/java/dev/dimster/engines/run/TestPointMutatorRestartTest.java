@@ -1,5 +1,6 @@
 package dev.dimster.engines.run;
 
+import dev.dimster.datagen.spec.DatasetResolver;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
@@ -18,7 +19,6 @@ import org.junit.Test;
 import dev.dimster.ConsumerProcMode;
 import dev.dimster.ConsumerType;
 import dev.dimster.ScenarioExpander.TestPoint;
-import dev.dimster.datagen.DatasetResolver;
 import dev.dimster.kafka.KafkaConfig;
 import dev.dimster.utils.distributor.MessageDistributorType;
 import dev.dimster.worker.topology.TopologyPlanner;

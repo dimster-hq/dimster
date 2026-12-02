@@ -1,8 +1,8 @@
 # E-commerce order lines: customers with names, emails and addresses,
-# a skewed product catalogue, and mostly-null discount codes. Columns are
+# a skewed product catalogue, and mostly-null discount codes. Fields are
 # generated independently (the customer name does not follow customer_id).
 # About 130 bytes per record as AVRO and 380 as JSON.
-columns:
+fields:
   order_id:         {type: SEQUENCE}
   order_time:       {type: TIMESTAMP, jitterMs: 1000}
   customer_id:      {type: LONG, min: 1, max: 9999999, cardinality: 200000, distribution: ZIPF, skew: 0.7}

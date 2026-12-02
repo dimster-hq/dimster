@@ -3,7 +3,7 @@
 # decimals. Wide and numeric, which suits columnar and projection
 # experiments. Only the shape is modelled; no TLC data is included.
 # About 90 bytes per record as AVRO and 410 as JSON.
-columns:
+fields:
   vendor_id:             {type: INT, min: 1, max: 2, cardinality: 2, distribution: ZIPF, skew: 0.5, scramble: false}
   pickup_time:           {type: TIMESTAMP, jitterMs: 600000}
   dropoff_time:          {type: TIMESTAMP}

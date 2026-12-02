@@ -14,7 +14,7 @@ import com.fasterxml.jackson.annotation.JsonUnwrapped;
 import org.HdrHistogram.Histogram;
 
 import dev.dimster.availability.AvailabilityResult;
-import dev.dimster.datagen.ResolvedDataset;
+import dev.dimster.datagen.spec.ResolvedDataset;
 import dev.dimster.flink.FlinkSpec;
 import dev.dimster.worker.commands.PeriodStats;
 
