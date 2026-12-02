@@ -423,7 +423,11 @@ fn docker_daemon_arch() -> Option<String> {
 // the warning context here as a starting point.
 
 /// Load the freshly built image into the cluster matching `distro`.
-fn load_image_into_distro(distro: Distro, image: &str, context: Option<&str>) -> Result<()> {
+pub(crate) fn load_image_into_distro(
+    distro: Distro,
+    image: &str,
+    context: Option<&str>,
+) -> Result<()> {
     match distro {
         Distro::Minikube => load_into_minikube(image),
         Distro::K3d => load_into_k3d(image, context),

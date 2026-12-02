@@ -81,7 +81,9 @@ This is the `exampleRemoteFull` template from `dimster init`, lightly edited. Th
 
 | Field | What it controls |
 |-------|------------------|
-| `version` | Apache Kafka image tag (combined with `image:` if you want a non-`apache/kafka` registry) |
+| `image` / `version` | The broker image, deployed as `<image>:<version>`. `image` defaults to `apache/kafka`; setting it needs `version` |
+| `localImage` | `true` for an image built on this host: deploy loads it into the local cluster (per `distro`) instead of pulling it, and a rebuilt image recreates the brokers and their PVCs |
+| `env` | Extra environment variables for the broker pods. `KAFKA_FORMAT_RELEASE_VERSION` formats storage at that metadata version (`kafka-storage.sh format --release-version`) |
 | `replicas` | Number of brokers in the StatefulSet |
 | `pvcSize` | Per-broker PVC size (each broker gets its own PVC) |
 | `pvcStorageClass` | StorageClass name applied to the PVC template (see page 03) |

@@ -409,6 +409,12 @@ pub struct KafkaEnvConfig {
     /// Combined with `version` to form the full image reference, e.g. "apache/kafka:4.2.0".
     pub image: Option<String>,
     pub version: Option<String>,
+    /// True when `image:version` is an image built on this host rather than
+    /// one in a registry. Deploy then loads it into the env's local Kubernetes
+    /// distribution (see `distro`), the broker pods never pull it, and a
+    /// rebuilt image recreates the brokers.
+    #[serde(default)]
+    pub local_image: bool,
     pub pvc_size: Option<String>,
     pub pvc_storage_class: Option<String>,
     pub heap: Option<String>,
@@ -740,6 +746,16 @@ impl Environment {
                 );
             }
             crate::commands::flink::check_memory(flink, name)?;
+        }
+        if let Some(kafka) = &self.kafka
+            && kafka.version.is_none()
+            && (kafka.image.is_some() || kafka.local_image)
+        {
+            bail!(
+                "Environment '{}' sets kafka.image or kafka.localImage but no kafka.version. \
+                 The image is deployed as <image>:<version>, so set kafka.version to its tag.",
+                name
+            );
         }
         if let Some(cpu_manager) = &self.cpu_manager {
             if cpu_manager.policy == CpuManagerPolicy::None && cpu_manager.full_pcpus_only {
@@ -1460,6 +1476,18 @@ environments:
                 "version {v}: msg {msg}"
             );
         }
+    }
+
+    #[test]
+    fn kafka_image_needs_a_version() {
+        let parse = |yaml: &str| serde_yaml::from_str::<Environment>(yaml).unwrap();
+        assert!(parse("kafka: {image: kafka-custom}").validate("e").is_err());
+        assert!(parse("kafka: {localImage: true}").validate("e").is_err());
+        let local =
+            parse("kafka: {image: kafka-custom, version: 4.2.0-custom, localImage: true}");
+        local.validate("e").unwrap();
+        assert!(local.kafka.unwrap().local_image);
+        assert!(!parse("kafka: {version: 4.2.0}").kafka.unwrap().local_image);
     }
 
     /// Future Kafka versions (beyond our highest flavor) automatically use
