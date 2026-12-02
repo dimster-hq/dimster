@@ -940,7 +940,8 @@ fn run_command(cli: Cli) -> Result<()> {
 
 /// The run settings every run mode takes from the env: its labels, its Kafka
 /// (following a `deploy: external-env` reference to the env hosting it), its
-/// topic tag and the broker config captured into the results. Callers fill in
+/// topic tag and the broker config captured into the results (that of its
+/// last deploy, see `broker_settings`). Callers fill in
 /// the run's own inputs (workloads, kafka config, annotations) with struct
 /// update syntax; worker assignment is left for `dimster run` to set.
 fn env_run_args(
@@ -950,7 +951,7 @@ fn env_run_args(
     metrics_output: Vec<MetricsOutput>,
 ) -> Result<commands::run::RunArgs> {
     let env_config = config.get_env(env)?;
-    let kafka = env_config.kafka.as_ref();
+    let (broker_config, extra_config) = broker_settings(config, env_config, env)?;
     Ok(commands::run::RunArgs {
         mode: mode.to_string(),
         kafka_config: None,
@@ -964,8 +965,8 @@ fn env_run_args(
         hardware: env_config.hardware.clone(),
         kafka: config.kafka_source(env)?,
         topic_tag: config.topic_tag(env),
-        broker_config: kafka.and_then(|k| k.broker_config.clone()),
-        extra_config: kafka.and_then(|k| k.extra_config.clone()),
+        broker_config,
+        extra_config,
         tls_config: env_config.tls_config().cloned(),
         metadata: Vec::new(),
         extra_dimensions: Vec::new(),
@@ -981,6 +982,27 @@ fn kafka_kubectl(config: &DimsterConfig, env: &str, kubectl: &Kubectl) -> Result
         KafkaSource::InCluster { namespace, .. } => Some(kubectl.for_namespace(&namespace)),
         KafkaSource::Connection(_) => None,
     })
+}
+
+/// Broker config + inline extra config for a run. Prefers what the last
+/// `dimster deploy` of this env actually used (so deploy-time
+/// `--env-override kafka.brokerConfig=...` carries through to the run),
+/// falling back to dimster-config.yaml when the env was never deployed here.
+fn broker_settings(
+    config: &DimsterConfig,
+    env_config: &config::Environment,
+    env: &str,
+) -> Result<(Option<String>, Option<String>)> {
+    if let Some(deployed) =
+        commands::run_configs::deployed_broker_settings(&config.results.dir, env)?
+    {
+        return Ok(deployed);
+    }
+    let kafka = env_config.kafka.as_ref();
+    Ok((
+        kafka.and_then(|k| k.broker_config.clone()),
+        kafka.and_then(|k| k.extra_config.clone()),
+    ))
 }
 
 /// Create Kubectl after validating the environment exists in config.

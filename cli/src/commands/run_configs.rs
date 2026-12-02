@@ -391,6 +391,42 @@ pub fn write_deploy_env_capture(
     Ok(dest)
 }
 
+/// Broker config settings (`kafka.brokerConfig`, `kafka.extraConfig`) from
+/// the last `dimster deploy` of `env_name`, so runs see the values deploy
+/// actually used — including any `--env-override` that never reached
+/// dimster-config.yaml. Returns `None` when no deploy capture exists, in
+/// which case callers fall back to the source config.
+pub fn deployed_broker_settings(
+    output_dir: &str,
+    env_name: &str,
+) -> Result<Option<(Option<String>, Option<String>)>> {
+    let path = deploy_env_capture_path(output_dir, env_name);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let content = std::fs::read_to_string(&path).map_err(|e| {
+        anyhow!(
+            "Failed to read deployed environment capture '{}': {}",
+            path.display(),
+            e
+        )
+    })?;
+    let env: serde_yaml::Value = serde_yaml::from_str(&content).map_err(|e| {
+        anyhow!(
+            "Failed to parse deployed environment capture '{}': {}",
+            path.display(),
+            e
+        )
+    })?;
+    let kafka_str = |key: &str| {
+        env.get("kafka")
+            .and_then(|k| k.get(key))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
+    Ok(Some((kafka_str("brokerConfig"), kafka_str("extraConfig"))))
+}
+
 fn deploy_env_capture_path(output_dir: &str, env_name: &str) -> PathBuf {
     Path::new(output_dir)
         .join(".dimster")
@@ -893,6 +929,36 @@ mod tests {
             .map(|k| k.as_str().unwrap().to_string())
             .collect();
         assert_eq!(keys, vec!["distro", "hardware", "deploy", "kafka"]);
+    }
+
+    #[test]
+    fn deployed_broker_settings_reflect_env_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir(&src).unwrap();
+        let out = tmp.path().join("out").to_string_lossy().into_owned();
+        let cfg = write_config(
+            &src,
+            "kafka:\n  brokerConfig: run/broker-configs/default.yaml\n  extraConfig: \"a=1\"",
+        );
+
+        assert!(deployed_broker_settings(&out, "local").unwrap().is_none());
+
+        write_deploy_env_capture(
+            &out,
+            &cfg,
+            "local",
+            &["kafka.brokerConfig=run/broker-configs/single-broker.yaml".into()],
+        )
+        .unwrap();
+
+        assert_eq!(
+            deployed_broker_settings(&out, "local").unwrap(),
+            Some((
+                Some("run/broker-configs/single-broker.yaml".to_string()),
+                Some("a=1".to_string())
+            ))
+        );
     }
 
     #[test]
