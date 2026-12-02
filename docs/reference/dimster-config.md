@@ -28,6 +28,7 @@ environments:
     system: <string>          # System-under-test label (optional)
     hardware: <string>        # Hardware description for metadata (optional)
     kafka_client_version: <string>  # Concrete kafka-clients version, e.g. "3.7.2", "4.1.0", "4.2.0" (default: "4.2.0")
+    kafka_client_flavor: <string>   # Impl module to build against: 3.x, 4.1 or 4.2.0 (default: from the version)
     deploy: <string>          # "full", "external" or "external-env" (default: "full")
     topicTag: <string>        # Tag scoping this env's Kafka topics and groups (default: the env name)
     cpuManager:               # Experimental kubelet CPU Manager validation
@@ -150,6 +151,7 @@ Each entry under `environments` defines a named deployment target.
 | `system` | string | -- | System-under-test label recorded in result metadata (e.g. `"Kafka 4.2"`, `"Redpanda 24.3"`). |
 | `hardware` | string | -- | Hardware description recorded in result metadata (e.g. `"3x m7i.2xlarge"`). |
 | `kafka_client_version` | string | `4.2.0` | Concrete `kafka-clients` version the worker and coordinator pods are built against (e.g. `"3.7.2"`, `"3.9.0"`, `"4.1.0"`, `"4.2.0"`). The CLI maps the version to the matching impl module and passes it through to Maven as `-Dkafka.version=<version>`, so the bundled jar is exactly what you ask for. Independent of `kafka.version` (the broker image tag). See [Kafka Versioning](../concepts/kafka-versioning.md) for the supported versions and the cross-version compatibility matrix. |
+| `kafka_client_flavor` | string | from the version | The impl module (`dimster-kafka-X`) to build against: `3.x`, `4.1` or `4.2.0`. When set, `kafka_client_version` is passed through to Maven as is rather than mapped, so it can be any version (e.g. a local snapshot). |
 | `deploy` | string | `full` | Deploy mode. `full` deploys Kafka brokers alongside workers. `external` connects to an existing Kafka cluster via the `connection` section. `external-env` uses the Kafka cluster of the env named in the [`externalEnv`](#externalenv) section. |
 | `topicTag` | string | env name | Tag that scopes the Kafka topics and consumer groups this env's coordinator creates and deletes: `dimster-<tag>-…`. Envs sharing a Kafka cluster each clean up only their own. Letters, digits, `.` and `_` only (no `-`); an env whose name has other characters must set it. See [Sharing a Kafka cluster](../deployment/10-shared-kafka.md#topic-tags-each-env-owns-its-topics). |
 | `metricsOutput` | list of strings | `[html]` | Prometheus metrics saved into the result directory after each run. `html` renders the Grafana dashboards as static HTML; `snapshot` saves the raw Prometheus data for the run, viewable later with `dimster dashboard --snapshot`. `[]` saves no metrics. Overridden per command by `--metrics-output`. See [Results and Charts](../concepts/results-and-charts.md#saving-metrics-after-a-run). |

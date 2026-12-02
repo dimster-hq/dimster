@@ -356,6 +356,12 @@ pub struct Environment {
     /// multi-version refactor keep deploying the historical 4.2.0 image.
     #[serde(default)]
     pub kafka_client_version: Option<String>,
+    /// The dimster-kafka-X impl module to build against, instead of the one
+    /// `kafka_client_version` maps to: one of `KAFKA_FLAVORS` (`3.x`, `4.1`,
+    /// `4.2.0`). Useful for clients whose versions are not standard releases
+    /// (e.g. local snapshots), so the version is passed through as is.
+    #[serde(default)]
+    pub kafka_client_flavor: Option<String>,
     #[serde(default)]
     pub deploy: DeployMode,
     /// For `deploy: external-env`: the env hosting the Kafka cluster.
@@ -680,12 +686,33 @@ impl Environment {
     /// `DEFAULT_KAFKA_VERSION` parsed otherwise. Errors on unsupported
     /// versions so typos surface at command time instead of as a confusing
     /// "image not found" later.
+    ///
+    /// `kafka_client_flavor`, if set, chooses the flavor, and the version is
+    /// passed through as is.
     pub fn kafka_flavor(&self) -> Result<(&'static str, &str)> {
         let version = self
             .kafka_client_version
             .as_deref()
             .unwrap_or(DEFAULT_KAFKA_VERSION);
-        parse_kafka_client_version(version)
+        let Some(requested) = self.kafka_client_flavor.as_deref() else {
+            return parse_kafka_client_version(version);
+        };
+        let flavor = KAFKA_FLAVORS
+            .iter()
+            .map(|&(_, _, _, flavor)| flavor)
+            .find(|&flavor| flavor == requested);
+        let Some(flavor) = flavor else {
+            let known: Vec<&str> = KAFKA_FLAVORS
+                .iter()
+                .map(|&(_, _, _, flavor)| flavor)
+                .collect();
+            bail!(
+                "Unknown kafka_client_flavor '{}'. Expected one of: {}",
+                requested,
+                known.join(", ")
+            );
+        };
+        Ok((flavor, version))
     }
 
     /// A minimal environment has no kafka, workers, or coordinator config
@@ -1488,6 +1515,35 @@ environments:
         local.validate("e").unwrap();
         assert!(local.kafka.unwrap().local_image);
         assert!(!parse("kafka: {version: 4.2.0}").kafka.unwrap().local_image);
+    }
+
+    /// An explicit flavor chooses the module whatever the version is called.
+    #[test]
+    fn kafka_client_flavor_overrides_the_version_mapping() {
+        let env = |flavor: Option<&str>, version: Option<&str>| Environment {
+            kafka_client_flavor: flavor.map(Into::into),
+            kafka_client_version: version.map(Into::into),
+            ..Default::default()
+        };
+        assert_eq!(
+            env(Some("4.2.0"), Some("4.3.0-SNAPSHOT"))
+                .kafka_flavor()
+                .unwrap(),
+            ("4.2.0", "4.3.0-SNAPSHOT")
+        );
+        // a release version can be built against an explicit flavor too
+        assert_eq!(
+            env(Some("4.1"), Some("4.2.0")).kafka_flavor().unwrap(),
+            ("4.1", "4.2.0")
+        );
+        assert_eq!(
+            env(Some("4.2.0"), None).kafka_flavor().unwrap(),
+            ("4.2.0", "4.2.0")
+        );
+        assert!(env(Some("5.0"), Some("5.0.0")).kafka_flavor().is_err());
+        // without a flavor, a non-release version fails
+        assert!(env(None, Some("4.3.0-SNAPSHOT")).kafka_flavor().is_err());
+        assert!(parse_kafka_client_version("4.5.0-SNAPSHOT").is_err());
     }
 
     /// Future Kafka versions (beyond our highest flavor) automatically use

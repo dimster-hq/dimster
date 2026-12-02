@@ -24,6 +24,8 @@ Dimster supports `kafka-clients` versions from 3.0.0 and up. The value of `kafka
 
 `kafka_client_version` defaults to `"4.2.0"` if the field is omitted. If you write a version outside the supported set the CLI errors out at `dimster build` time with a clear message.
 
+The CLI picks the impl module (the *flavor*) from the version. To choose it yourself, set `kafka_client_flavor` to one of `3.x`, `4.1`, or `4.2.0`; the version is then passed through as is, which lets you build against a client whose version is not a standard release (such as a local snapshot).
+
 If a workload requests `consumerType: SHARE_GROUP` against a build whose `kafka_client_version` doesn't support share groups, the benchmark fails immediately with a clear `"Share groups are not supported"` message.
 
 ## Workflow for switching client version
