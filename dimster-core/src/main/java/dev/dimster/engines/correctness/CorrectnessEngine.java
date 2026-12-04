@@ -21,6 +21,7 @@ import dev.dimster.worker.commands.CountersStats;
 import dev.dimster.worker.commands.CumulativeLatencies;
 import dev.dimster.worker.commands.PeriodStats;
 import dev.dimster.worker.commands.ProducerWorkAssignment;
+import dev.dimster.utils.CoordinatorLog;
 import dev.dimster.utils.Sleeper;
 import dev.dimster.hooks.HookPoint;
 
@@ -51,6 +52,8 @@ public class CorrectnessEngine extends BaseEngine implements ModificationTarget 
     private int currentTestIndex;
     private int totalTestPoints;
     private long testPointStartNanos;
+    /** Tracks whether the DRAIN-mode lag legend has been printed for this workload. */
+    private boolean drainLegendPrinted;
 
     public CorrectnessEngine(CorrectnessWorkload workload, Worker worker, TopologyPlanner topologyPlanner,
                              KafkaConfig fileKafkaConfig, AtomicBoolean stopRequested) {
@@ -83,6 +86,7 @@ public class CorrectnessEngine extends BaseEngine implements ModificationTarget 
         int totalTests = allPoints.size();
 
         applyPrintMessages(allPoints);
+        drainLegendPrinted = false;
 
         try {
             for (int i = startTestPoint; i < allPoints.size(); i++) {
@@ -99,12 +103,15 @@ public class CorrectnessEngine extends BaseEngine implements ModificationTarget 
                             return sr;
                         });
 
-                log.info("--- Correctness test {}/{}: {} ---", i + 1, totalTests, point.label());
-                log.info("Merged workload:\n{}", point.toLogString());
+                long tpStartNanos = System.nanoTime();
+                CoordinatorLog.logSectionStart(log, CoordinatorLog.testPointStartTitle(
+                        i, totalTests, point.label(),
+                        point.scenarioName(), point.scenarioIndex(), point.totalScenarios()));
+                CoordinatorLog.logConfig(log, point.toLogString());
 
                 this.currentTestIndex = i;
                 this.totalTestPoints = totalTests;
-                this.testPointStartNanos = System.nanoTime();
+                this.testPointStartNanos = tpStartNanos;
 
                 // Stamp the scenario boundary the first time we touch it, then
                 // refresh the end after every test so the exporter knows the
@@ -119,15 +126,25 @@ public class CorrectnessEngine extends BaseEngine implements ModificationTarget 
 
                 String status = outcome.correctness.passed ? "PASSED" : "FAILED";
                 log.info("    Result: {} — sent={}, received={}, lost={}, duplicates={}, outOfOrder={}, crc={}",
-                        status, outcome.correctness.totalSent, outcome.correctness.totalReceived,
-                        outcome.correctness.lostMessages, outcome.correctness.duplicateCount,
-                        outcome.correctness.outOfOrderCount, outcome.correctness.crcFailureCount);
+                        status,
+                        CoordinatorLog.formatCount(outcome.correctness.totalSent),
+                        CoordinatorLog.formatCount(outcome.correctness.totalReceived),
+                        CoordinatorLog.formatCount(outcome.correctness.lostMessages),
+                        CoordinatorLog.formatCount(outcome.correctness.duplicateCount),
+                        CoordinatorLog.formatCount(outcome.correctness.outOfOrderCount),
+                        CoordinatorLog.formatCount(outcome.correctness.crcFailureCount));
 
                 if (checkpointCallback != null) {
                     checkpointCallback.onTestPointCompleted(i, result);
                 }
 
-                cooldownBetweenTests(workload.engineConfig.cooldownMinutes, point, i, totalTests);
+                teardownTestPoint(point, i, totalTests);
+
+                long tpElapsedMs = (System.nanoTime() - tpStartNanos) / 1_000_000L;
+                CoordinatorLog.logSectionEnd(log, CoordinatorLog.testPointEndTitle(
+                        i, totalTests, point.label(), status, tpElapsedMs));
+
+                cooldownAfterTestPoint(workload.engineConfig.cooldownMinutes, i, totalTests);
             }
         } catch (StopRequestedException e) {
             // Surface the stop to BenchmarkRunner so it does not treat the
@@ -152,14 +169,14 @@ public class CorrectnessEngine extends BaseEngine implements ModificationTarget 
                             + "duplicate violations.");
         }
 
+        CoordinatorLog.logSubPhase(log, "Setup");
         worker.stopAll();
         worker.awaitStopComplete(java.time.Duration.ofMinutes(10));
         KafkaConfig pointConfig = point.kafkaConfig();
         worker.setKafkaConfig(pointConfig);
         openCluster(pointConfig);
 
-        cluster.deleteTestTopics();
-        cluster.deleteTestGroups();
+        cleanupLeftovers();
 
         // Enable correctness mode on the worker (payload encoding, tracker setup).
         // The topology-side correctness behavior (one-partition-per-producer pinning,
@@ -371,11 +388,11 @@ public class CorrectnessEngine extends BaseEngine implements ModificationTarget 
             throws IOException {
         // Allow consumer group assignment to stabilize before starting the workload
         // to avoid false duplicates from rebalancing
-        log.info("Waiting 10s for consumer group assignment to stabilize...");
+        log.info("    Waiting 10s for consumer group assignment to stabilize...");
         Sleeper.sleepOrStop(stopRequested, 10_000, true);
 
         worker.startLoad(workAssignment);
-        log.info("----- Correctness test [CONCURRENT] ({}m) -----", config.testDurationMinutes);
+        CoordinatorLog.logSubPhase(log, String.format("Correctness [CONCURRENT] (%dm)", config.testDurationMinutes));
         worker.resetStats();
         CumulativeLatencies agg;
         consumerRestartController.openWindow();
@@ -390,8 +407,8 @@ public class CorrectnessEngine extends BaseEngine implements ModificationTarget 
         }
 
         worker.pauseProducers();
-        log.info("----- Grace period ({}s) — waiting for in-flight messages -----",
-                config.gracePeriodSeconds);
+        CoordinatorLog.logSubPhase(log, String.format("Grace period (%ds) — draining in-flight messages",
+                config.gracePeriodSeconds));
         waitForDrain(config.gracePeriodSeconds, point.messageSize(), correctnessSeries);
 
         return agg;
@@ -425,9 +442,9 @@ public class CorrectnessEngine extends BaseEngine implements ModificationTarget 
                 ? Duration.ZERO : Duration.ofMinutes(config.testDurationMinutes);
 
         if (targetBacklogBytes > 0) {
-            log.info("----- Producing backlog [DRAIN] (target: {} GB) -----", config.backlogSizeGB);
+            CoordinatorLog.logSubPhase(log, "Producing backlog [DRAIN] (target: " + config.backlogSizeGB + " GB)");
         } else {
-            log.info("----- Producing backlog [DRAIN] ({}m) -----", config.testDurationMinutes);
+            CoordinatorLog.logSubPhase(log, String.format("Producing backlog [DRAIN] (%dm)", config.testDurationMinutes));
         }
 
         long buildStart = System.currentTimeMillis();
@@ -441,15 +458,17 @@ public class CorrectnessEngine extends BaseEngine implements ModificationTarget 
         long backlogMessages = buildCounters.messagesSent();
         long backlogSizeBytes = backlogMessages * point.messageSize();
         long buildDurationMs = System.currentTimeMillis() - buildStart;
-        log.info("    Backlog built: {} messages, {}MB in {}s",
-                backlogMessages, backlogSizeBytes / 1_000_000, buildDurationMs / 1000);
+        log.info("    Backlog built: {} messages, {} MB in {}",
+                CoordinatorLog.formatCount(backlogMessages),
+                CoordinatorLog.formatCount(backlogSizeBytes / 1_000_000),
+                CoordinatorLog.formatDuration(buildDurationMs));
 
         // === DRAIN PHASE ===
-        log.info("----- Draining backlog (producers paused) -----");
+        CoordinatorLog.logSubPhase(log, "Draining backlog (producers paused)");
 
         // Create consumers now that backlog is built — they start consuming immediately.
         // The distribution was already planned upfront in runSingleTest.
-        log.info("Creating consumers. Initial consumer rebalancing will likely create duplicates.");
+        log.info("    Initial consumer rebalancing may produce duplicates");
         createConsumers();
         worker.setMaxConsumerRecreations(workload.engineConfig.maxConsumerRecreations);
         waitForClientsReady("CONSUMER", 60);
@@ -490,12 +509,15 @@ public class CorrectnessEngine extends BaseEngine implements ModificationTarget 
             lagSampler = new BrokerLagSampler(() -> cluster.totalGroupLag(groupNames, isShareGroup),
                     lagRefreshIntervalMs, BrokerLagSampler.DEFAULT_MAX_WAIT_MS);
 
-            String lagDescription = isShareGroup
-                    ? "broker-reported share group lag (LogEndOffset - StartOffset)"
-                    : "broker-reported consumer group lag (LogEndOffset - CommittedOffset)";
-            log.info("    'lag' = {}, refreshed every {}s via admin API, waiting up to {}s; a slower fetch shows"
-                            + " the previous value with its age '(Ns)', '?' = last fetch failed",
-                    lagDescription, lagRefreshIntervalMs / 1000, BrokerLagSampler.DEFAULT_MAX_WAIT_MS / 1000);
+            if (!drainLegendPrinted) {
+                drainLegendPrinted = true;
+                String lagDescription = isShareGroup
+                        ? "broker-reported share group lag (LogEndOffset - StartOffset)"
+                        : "broker-reported consumer group lag (LogEndOffset - CommittedOffset)";
+                log.info("    'lag' = {}, refreshed every {}s via admin API, waiting up to {}s; a slower fetch shows"
+                                + " the previous value with its age '(Ns)', '?' = last fetch failed",
+                        lagDescription, lagRefreshIntervalMs / 1000, BrokerLagSampler.DEFAULT_MAX_WAIT_MS / 1000);
+            }
             log.info(String.format("    %12s %14s %14s %12s %10s %14s",
                     "cons msg/s", "total sent", "total recv", "backlog", "backlog MB", "lag"));
         }

@@ -2,6 +2,7 @@ package dev.dimster.engines.run;
 
 import dev.dimster.BaseEngine;
 import dev.dimster.BaseWorkload;
+import dev.dimster.utils.CoordinatorLog;
 import dev.dimster.utils.Sleeper;
 import dev.dimster.BenchmarkRunner;
 import dev.dimster.RepeatMerger;
@@ -172,9 +173,6 @@ public class WorkloadEngine extends BaseEngine implements ModificationTarget {
                 null, null, runDefaults);
         int totalTests = allPoints.size();
 
-        log.info("Workload '{}' has {} test point(s), starting from {}", workload.name,
-                totalTests, startTestPoint);
-
         applyPrintMessages(allPoints);
 
         // Sum per-test-point durations — when scenarios sweep testDurationMinutes /
@@ -200,10 +198,11 @@ public class WorkloadEngine extends BaseEngine implements ModificationTarget {
                             return sr;
                         });
 
-                if (totalTests > 1) {
-                    log.info("──────── Test point {}/{}: {} ────────", i + 1, totalTests, point.label());
-                }
-                log.info("Merged workload:\n{}", point.toLogString());
+                long tpStartNanos = System.nanoTime();
+                CoordinatorLog.logSectionStart(log, CoordinatorLog.testPointStartTitle(
+                        i, totalTests, point.label(),
+                        point.scenarioName(), point.scenarioIndex(), point.totalScenarios()));
+                CoordinatorLog.logConfig(log, point.toLogString());
 
                 // Sum durations of points already finished (each may have its own
                 // ramp/warmup/test durations when scenarios sweep them).
@@ -229,7 +228,13 @@ public class WorkloadEngine extends BaseEngine implements ModificationTarget {
                     checkpointCallback.onTestPointCompleted(i, result);
                 }
 
-                cooldownBetweenTests(workload.engineConfig.cooldownMinutes, point, i, totalTests);
+                teardownTestPoint(point, i, totalTests);
+
+                long tpElapsedMs = (System.nanoTime() - tpStartNanos) / 1_000_000L;
+                CoordinatorLog.logSectionEnd(log, CoordinatorLog.testPointEndTitle(
+                        i, totalTests, point.label(), null, tpElapsedMs));
+
+                cooldownAfterTestPoint(workload.engineConfig.cooldownMinutes, i, totalTests);
             }
         } catch (StopRequestedException e) {
             // Surface the stop to BenchmarkRunner so it does not treat the
@@ -247,18 +252,18 @@ public class WorkloadEngine extends BaseEngine implements ModificationTarget {
     }
 
     private RunResult.TestEntry runSingleTest(TestPoint point) throws Exception {
+        CoordinatorLog.logSubPhase(log, "Setup");
         worker.stopAll();
         worker.awaitStopComplete(Duration.ofMinutes(10));
-        log.info("Stopped any running workers");
+        log.debug("Stopped any running workers");
 
         KafkaConfig pointConfig = point.kafkaConfig();
         worker.setKafkaConfig(pointConfig);
-        log.info("Workers configured with Kafka config");
+        log.debug("Workers configured with Kafka config");
 
         openCluster(pointConfig);
 
-        cluster.deleteTestTopics();
-        cluster.deleteTestGroups();
+        cleanupLeftovers();
         cancelLeftoverFlinkJobs(point);
 
         // Plan the virtual topology first — it owns topic and consumer-group naming —
@@ -276,20 +281,20 @@ public class WorkloadEngine extends BaseEngine implements ModificationTarget {
 
         if (workload.availabilityConfig != null) {
             cluster.createTopic(cluster.availProbeTopic(), workload.availabilityConfig.probePartitions);
-            log.info("Created availability probe topic ({} partitions)", workload.availabilityConfig.probePartitions);
-            worker.enableAvailability(workload.availabilityConfig);
-            log.info("Availability probes enabled (threshold={}ms, timeout={}s)",
+            log.info("    Availability probes enabled ({}, threshold={}ms, timeout={}s)",
+                    CoordinatorLog.plural(workload.availabilityConfig.probePartitions, "partition"),
                     workload.availabilityConfig.unavailabilityThresholdMs,
                     workload.availabilityConfig.probeTimeoutSeconds);
+            worker.enableAvailability(workload.availabilityConfig);
         }
 
         if (workload.engineConfig.perPartitionMetrics) {
             worker.enablePerPartitionMetrics();
-            log.info("Per-partition metrics enabled");
+            log.debug("Per-partition metrics enabled");
         }
         if (workload.engineConfig.perConsumerMetrics) {
             worker.enablePerConsumerMetrics();
-            log.info("Per-consumer metrics enabled");
+            log.debug("Per-consumer metrics enabled");
         }
 
         configureDataset(point);
@@ -306,9 +311,6 @@ public class WorkloadEngine extends BaseEngine implements ModificationTarget {
         } else {
             ensureReady(topics, point.consumerGroupsPerTopic(), 60);
         }
-
-        log.info("--------------- WORKLOAD : {} --- CONFIG : {} ---------------",
-                workload.name, pointConfig.name != null ? pointConfig.name : "embedded");
 
         // --- benchmark execution ---
         testPointStartNanos = System.nanoTime();
@@ -373,8 +375,9 @@ public class WorkloadEngine extends BaseEngine implements ModificationTarget {
             if (rampEnabled) {
                 rampActive = true;
                 try {
-                    log.info("----- Starting ramp-up ({} intervals × {}s, target {} msg/s) ------",
-                            pointRunConfig.rampIntervals, pointRunConfig.rampIntervalSeconds, rampTargetRate);
+                    CoordinatorLog.logSubPhase(log, String.format("Ramp-up (%d intervals × %ds, target %s msg/s)",
+                            pointRunConfig.rampIntervals, pointRunConfig.rampIntervalSeconds,
+                            CoordinatorLog.formatCount((long) rampTargetRate)));
                     for (int i = 1; i <= pointRunConfig.rampIntervals; i++) {
                         throwOnStopRequested(stopRequested);
                         double stepRate = rampTargetRate * i / pointRunConfig.rampIntervals;
@@ -382,8 +385,8 @@ public class WorkloadEngine extends BaseEngine implements ModificationTarget {
                         if (i > 1) {
                             worker.adjustPublishRate(stepRate);
                         }
-                        log.info("Ramp interval {}/{}: target {} msg/s",
-                                i, pointRunConfig.rampIntervals, stepRate);
+                        log.info("    Ramp interval {}/{}: target {} msg/s",
+                                i, pointRunConfig.rampIntervals, CoordinatorLog.formatCount((long) stepRate));
                         collectStats(Duration.ofSeconds(pointRunConfig.rampIntervalSeconds), false);
                         // collectStats returned early if --skip-phase fired.
                         // Break the ramp for-loop too so we stop stepping
@@ -419,7 +422,7 @@ public class WorkloadEngine extends BaseEngine implements ModificationTarget {
             if (pointRunConfig.warmupDurationMinutes > 0) {
                 throwOnStopRequested(stopRequested);
 
-                log.info("----- Starting warm-up traffic ({}m) ------", pointRunConfig.warmupDurationMinutes);
+                CoordinatorLog.logSubPhase(log, String.format("Warm-up (%dm)", pointRunConfig.warmupDurationMinutes));
                 collectStats(Duration.ofMinutes(pointRunConfig.warmupDurationMinutes), false);
             }
             // Defensive clear before the test phase begins (handles a
@@ -441,12 +444,12 @@ public class WorkloadEngine extends BaseEngine implements ModificationTarget {
                     assignments.add(new ProbeAssignment(cluster.availProbeTopic(), p));
                 }
                 worker.startAvailabilityProbes(assignments);
-                log.info("Availability probes started ({} partitions, 1 probe/partition/sec)",
-                        workload.availabilityConfig.probePartitions);
+                log.info("    Availability probes started ({}, 1 probe/partition/sec)",
+                        CoordinatorLog.plural(workload.availabilityConfig.probePartitions, "partition"));
             }
 
             // start the recorded benchmark  -----------
-            log.info("----- Starting benchmark traffic ({}m) ------", pointRunConfig.testDurationMinutes);
+            CoordinatorLog.logSubPhase(log, String.format("Benchmark (%dm)", pointRunConfig.testDurationMinutes));
 
             measureStart = Instant.now();
             testResult = collectStats(Duration.ofMinutes(pointRunConfig.testDurationMinutes), true);
@@ -489,7 +492,7 @@ public class WorkloadEngine extends BaseEngine implements ModificationTarget {
         entry.flink = flinkResult(point);
         if (entry.flink != null) {
             entry.flink.selectivity = selectivity(testResult.results, point.consumerGroupsPerTopic());
-            log.info("Flink job {}: selectivity {} (records consumed per record produced and group), {} restarts",
+            log.info("    Flink job {}: selectivity {} (records consumed per record produced and group), {} restarts",
                     entry.flink.jobId, entry.flink.selectivity, entry.flink.restarts);
         }
         return entry;
@@ -883,7 +886,11 @@ public class WorkloadEngine extends BaseEngine implements ModificationTarget {
 
     private void setConsumerRecreation() {
         worker.setMaxConsumerRecreations(workload.engineConfig.maxConsumerRecreations);
-        log.info("Set max consumer recreations to {}", workload.engineConfig.maxConsumerRecreations);
+        if (workload.engineConfig.maxConsumerRecreations > 0) {
+            log.info("    Max consumer recreations: {}", workload.engineConfig.maxConsumerRecreations);
+        } else {
+            log.debug("Set max consumer recreations to 0");
+        }
     }
 
     private static double effectiveTargetRate(TestPoint point) {
@@ -1429,7 +1436,8 @@ public class WorkloadEngine extends BaseEngine implements ModificationTarget {
             result.results.perPartitionResults.add(pr);
         }
 
-        log.info("Per-partition metrics recorded for {} partitions", result.results.perPartitionResults.size());
+        log.info("    Per-partition metrics recorded for {}",
+                CoordinatorLog.plural(result.results.perPartitionResults.size(), "partition"));
     }
 
     private static String formatAvailabilityTable(AvailabilityResult.AvailabilityData a) {

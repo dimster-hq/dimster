@@ -1,5 +1,6 @@
 package dev.dimster.hooks;
 
+import dev.dimster.utils.CoordinatorLog;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -82,18 +83,20 @@ public class Hooks {
      * {@link HookFailedException}; with CONTINUE it is recorded and skipped.
      */
     public void run(HookPoint point, HookContext context) {
-        for (HookConfig hook : config.forPoint(point)) {
-            log.info("Running {} hook '{}'{}", point.yamlName(), hook.script,
-                    context.testPointIndex() >= 0 ? " for test point " + (context.testPointIndex() + 1) : "");
+        List<HookConfig> pointHooks = config.forPoint(point);
+        if (pointHooks.isEmpty()) return;
+        CoordinatorLog.logSubPhase(log, "Hooks (" + point.yamlName() + ")");
+        for (HookConfig hook : pointHooks) {
+            log.info("    Running '{}'...", hook.script);
             HookExecution execution = execute(point, hook, context);
             synchronized (executions) {
                 executions.add(execution);
             }
             if (execution.succeeded()) {
-                log.info("{} hook '{}' completed in {}ms", point.yamlName(), hook.script, execution.durationMs);
+                log.info("    Finished '{}' ({})", hook.script, CoordinatorLog.formatDuration(execution.durationMs));
             } else if (hook.onFailure == HookConfig.OnFailure.CONTINUE) {
-                log.warn("{} hook '{}' failed ({}), continuing as configured",
-                        point.yamlName(), hook.script, describeFailure(execution));
+                log.warn("    Hook '{}' failed ({}), continuing as configured",
+                        hook.script, describeFailure(execution));
             } else {
                 throw new HookFailedException("%s hook '%s' failed (%s)".formatted(
                         point.yamlName(), hook.script, describeFailure(execution)));

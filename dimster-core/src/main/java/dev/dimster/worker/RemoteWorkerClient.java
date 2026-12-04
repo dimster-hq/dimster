@@ -71,7 +71,7 @@ public class RemoteWorkerClient implements Worker {
     public RemoteWorkerClient(TopologyPlanner planner) {
         this.planner = planner;
 
-        log.info("Mode: {} - producers: {} - consumers: {}", planner.mode(),
+        log.debug("Mode: {} - producers: {} - consumers: {}", planner.mode(),
                 planner.producerWorkers(), planner.consumerWorkers());
 
         // this.httpClient = HttpClient.newBuilder()
@@ -103,7 +103,7 @@ public class RemoteWorkerClient implements Worker {
             byWorker.computeIfAbsent(vp.worker(), k -> new ArrayList<>()).add(vp);
         }
         this.activeProducerWorkerCount = byWorker.size();
-        log.info("Distributing {} producers across {} workers",
+        log.debug("Distributing {} producers across {} workers",
                 producers.size(), activeProducerWorkerCount);
 
         List<CompletableFuture<Void>> futures = byWorker.entrySet().stream().map(entry -> {
@@ -132,7 +132,7 @@ public class RemoteWorkerClient implements Worker {
         int procParallelism = consumerSet.consumerProcParallelism();
         ConsumerProcMode procMode = consumerSet.consumerProcMode();
         int procCapacity = consumerSet.consumerProcCapacity();
-        log.info("Distributing {} consumers across {} workers",
+        log.debug("Distributing {} consumers across {} workers",
                 consumerSet.consumers().size(), byWorker.size());
 
         List<CompletableFuture<Void>> futures = byWorker.entrySet().stream().map(entry -> {

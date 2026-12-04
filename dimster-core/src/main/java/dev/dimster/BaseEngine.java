@@ -9,6 +9,7 @@ import dev.dimster.hooks.Hooks;
 import dev.dimster.kafka.KafkaCluster;
 import dev.dimster.kafka.KafkaConfig;
 import dev.dimster.kafka.KafkaSpi;
+import dev.dimster.utils.CoordinatorLog;
 import dev.dimster.utils.Sleeper;
 import dev.dimster.utils.StopRequestedException;
 import dev.dimster.utils.distributor.MessageDistributorType;
@@ -186,36 +187,63 @@ public abstract class BaseEngine implements AutoCloseable {
     }
 
     /**
-     * Sleep between test points to let Kafka stabilize and metric scrapers
-     * collect all stats before the next test point deletes topics/groups.
-     * Runs the afterTestPoint hooks once the test point's resources are gone.
-     * Skips the cooldown after the last test point.
+     * Deletes leftover test topics (except {@code keepTopics}) and groups before
+     * setting up a test point or pre-build. Logs only when leftovers existed.
      */
-    protected void cooldownBetweenTests(int cooldownMinutes, ScenarioExpander.TestPoint point,
-                                        int currentIndex, int totalTests) throws IOException {
-        cooldownBetweenTests(cooldownMinutes, point, currentIndex, totalTests, Set.of());
+    protected void cleanupLeftovers(Set<String> keepTopics) {
+        int topicsDeleted = cluster.deleteTestTopics(keepTopics);
+        KafkaCluster.DeletedGroups groupsDeleted = cluster.deleteTestGroups();
+        String summary = CoordinatorLog.formatCleanupSummary(
+                groupsDeleted.consumerGroups(), groupsDeleted.shareGroups(), topicsDeleted, 0, true);
+        if (!summary.isEmpty()) {
+            log.info("    {}", summary);
+        }
+    }
+
+    /** Deletes all leftover test topics and groups owned by this cluster's tag. */
+    protected void cleanupLeftovers() {
+        cleanupLeftovers(Set.of());
     }
 
     /**
-     * As above, keeping the {@code retainTopics} (e.g. a backlog the next
-     * test point reuses), which the afterTestPoint hooks are told about.
+     * Tears down a finished test point: waits 30s for metrics scraping, stops
+     * clients and any Flink job, deletes groups and topics, and runs
+     * {@code afterTestPoint} hooks. Called inside the test point's START/END envelope.
      */
-    protected void cooldownBetweenTests(int cooldownMinutes, ScenarioExpander.TestPoint point,
-                                        int currentIndex, int totalTests, Set<String> retainTopics) throws IOException {
-        log.info("Test point teardown: Stops all producers, consumers, deletes the topics and groups");
-        log.info("Test point teardown: Waiting for 30 seconds for metrics scraping before starting");
-        sleep(30000);
+    protected void teardownTestPoint(ScenarioExpander.TestPoint point,
+                                     int currentIndex, int totalTests) throws IOException {
+        teardownTestPoint(point, currentIndex, totalTests, Set.of());
+    }
+
+    /**
+     * As above, keeping {@code retainTopics} (e.g. a backlog a later test point
+     * reuses), which {@code afterTestPoint} hooks are told about.
+     */
+    protected void teardownTestPoint(ScenarioExpander.TestPoint point,
+                                     int currentIndex, int totalTests, Set<String> retainTopics) throws IOException {
+        long startNanos = System.nanoTime();
+        CoordinatorLog.logSubPhase(log, "Teardown");
+        log.info("    Waiting 30s for metrics scrape...");
+        sleep(30_000);
 
         releaseTestPointResources(retainTopics);
-        log.info("Test point teardown: Completed");
+        long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+        log.info("    Teardown complete ({})", CoordinatorLog.formatDuration(elapsedMs));
 
         runHooks(HookPoint.AFTER_TEST_POINT, point, currentIndex, totalTests, new ArrayList<>(retainTopics));
+    }
 
+    /**
+     * Waits between test points when {@code cooldownMinutes > 0} and more test
+     * points remain. Called outside the test point's START/END envelope; silent
+     * when no cooldown is configured or after the final test point.
+     */
+    protected void cooldownAfterTestPoint(int cooldownMinutes, int currentIndex, int totalTests) {
         if (cooldownMinutes > 0 && currentIndex < totalTests - 1 && !stopRequested.get()) {
-            log.info("Cooldown: waiting {}m before next test point...", cooldownMinutes);
+            log.info("── Cooldown: waiting {}m before test point {}/{}... ──",
+                    cooldownMinutes, currentIndex + 2, totalTests);
             sleep(cooldownMinutes * 60_000L);
-        } else {
-            log.info("Cooldown: No cooldown configured, moving onto next test point");
+            log.info("  Cooldown complete\n");
         }
     }
 
@@ -225,7 +253,7 @@ public abstract class BaseEngine implements AutoCloseable {
      * resources, without the scrape wait, hooks or cooldown.
      */
     protected void releaseTestPointResources(Set<String> retainTopics) throws IOException {
-        log.info("Test point teardown: Stopping all producers and consumers");
+        log.info("    Stopping clients...");
         worker.stopAll();
         if (!stopRequested.get())
             worker.awaitStopComplete(java.time.Duration.ofMinutes(5));
@@ -233,11 +261,13 @@ public abstract class BaseEngine implements AutoCloseable {
         // The Flink job reads and writes the test topics: stop it before they go.
         stopFlink();
 
-        log.info("Test point teardown: Deleting topics and groups");
-        cluster.deleteTestGroups();
-        cluster.deleteTestTopics(retainTopics);
-        if (!retainTopics.isEmpty()) {
-            log.info("Test point teardown: Kept {} topic(s) for reuse by the next test point", retainTopics.size());
+        KafkaCluster.DeletedGroups groupsDeleted = cluster.deleteTestGroups();
+        int topicsDeleted = cluster.deleteTestTopics(retainTopics);
+        String summary = CoordinatorLog.formatCleanupSummary(
+                groupsDeleted.consumerGroups(), groupsDeleted.shareGroups(),
+                topicsDeleted, retainTopics.size(), false);
+        if (!summary.isEmpty()) {
+            log.info("    {}", summary);
         }
     }
 
@@ -265,26 +295,31 @@ public abstract class BaseEngine implements AutoCloseable {
 
     protected void waitForClientsReady(String clientTypeFilter, int timeoutSeconds) throws IOException {
         String label = clientTypeFilter.toLowerCase();
-        log.info("Waiting for {}s to be running", label);
+        long startNanos = System.nanoTime();
+        log.debug("Waiting for {}s to be running", label);
         Instant deadline = Instant.now().plus(Duration.ofSeconds(timeoutSeconds));
         while (Instant.now().isBefore(deadline)) {
             ClientHealth health = worker.getHealth();
             checkForFailedClients(health);
             ClientHealth.ClientCounts counts = health.countsFor(clientTypeFilter);
             if (counts.total() > 0 && counts.allRunning()) {
-                log.info("All {}s are running", label);
+                long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+                log.info("    {} ready ({})",
+                        CoordinatorLog.plural(counts.total(), label),
+                        CoordinatorLog.formatDuration(elapsedMs));
                 return;
             }
             sleep(1000);
         }
-        log.warn("Timed out waiting for {}s to be running", label);
+        log.warn("    Timed out waiting for {}s to be running", label);
     }
 
     protected void ensureReady(List<String> topics, int consumerGroupsPerTopic,
                                int readyTimeoutSeconds) throws IOException {
         awaitAllClientsRunning(readyTimeoutSeconds);
 
-        log.info("Probing topics to verify end-to-end connectivity");
+        long probeStartNanos = System.nanoTime();
+        log.info("    Probing end-to-end connectivity...");
         int expectedMessages = topics.size() * consumerGroupsPerTopic;
         worker.probeProducers();
 
@@ -293,29 +328,32 @@ public abstract class BaseEngine implements AutoCloseable {
         while (Instant.now().isBefore(deadline)) {
             long totalReceived = worker.getProbesReceived();
             if (totalReceived >= expectedMessages) {
-                log.info("All topics verified — consumers are receiving messages");
+                long elapsedMs = (System.nanoTime() - probeStartNanos) / 1_000_000L;
+                log.info("    Connectivity verified ({})", CoordinatorLog.formatDuration(elapsedMs));
                 return;
             }
             if (Duration.between(lastProbe, Instant.now()).toSeconds() >= 10) {
                 checkForFailedClients(worker.getHealth());
-                log.info("{} probe messages received. Performing another producer probe", totalReceived);
+                log.info("    {}/{} probe messages received; re-probing...", totalReceived, expectedMessages);
                 worker.probeProducers();
                 lastProbe = Instant.now();
             }
             Sleeper.sleepOrStop(stopRequested, 1000, true);
         }
-        log.warn("Timed out waiting for consumers to receive all probe messages. {}/{} received",
+        log.warn("    Timed out waiting for consumers to receive all probe messages ({}/{})",
                 worker.getProbesReceived(), expectedMessages);
     }
 
     private void awaitAllClientsRunning(int readyTimeoutSeconds) throws IOException {
-        log.info("Waiting for all clients to be running");
+        long startNanos = System.nanoTime();
+        log.debug("Waiting for all clients to be running");
         Instant deadline = Instant.now().plus(Duration.ofSeconds(readyTimeoutSeconds));
         while (Instant.now().isBefore(deadline)) {
             ClientHealth health = worker.getHealth();
             checkForFailedClients(health);
             if (health.allRunning()) {
-                log.info("All clients are running");
+                long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+                log.info("    All clients ready ({})", CoordinatorLog.formatDuration(elapsedMs));
                 return;
             }
             Sleeper.sleepOrStop(stopRequested, 1000, true);
@@ -334,19 +372,20 @@ public abstract class BaseEngine implements AutoCloseable {
         awaitAllClientsRunning(readyTimeoutSeconds);
 
         int expectedMessages = consumerTopics.size() * consumerGroupsPerTopic;
-        log.info("Sending one probe per producer to the input topics; "
-                + "probes reach the consumers only if the Flink SQL keeps them");
+        long probeStartNanos = System.nanoTime();
+        log.info("    Probing input topics through Flink (probes reach consumers only if SQL keeps them)...");
         worker.probeProducers();
         Instant deadline = Instant.now().plus(Duration.ofSeconds(30));
         while (Instant.now().isBefore(deadline)) {
             if (worker.getProbesReceived() >= expectedMessages) {
-                log.info("All probes reached the consumers on the output topics");
+                long elapsedMs = (System.nanoTime() - probeStartNanos) / 1_000_000L;
+                log.info("    All probes reached consumers on output topics ({})",
+                        CoordinatorLog.formatDuration(elapsedMs));
                 return;
             }
             Sleeper.sleepOrStop(stopRequested, 1000, true);
         }
-        log.info("{}/{} probes reached the consumers within 30s; continuing "
-                        + "(probes are ordinary rows, so the Flink SQL may filter them out)",
+        log.info("    {}/{} probes reached consumers within 30s; continuing (Flink SQL may filter them out)",
                 worker.getProbesReceived(), expectedMessages);
     }
 
@@ -478,11 +517,16 @@ public abstract class BaseEngine implements AutoCloseable {
                 staticConsumerPartitions,
                 outputPartitionsPerTopic);
         this.plannedTopology = topologyPlanner.plan(spec, inputTopics);
-        log.info("Planned topology: {} topics, {} producers, {} consumers, {} active producer workers",
-                plannedTopology.topicPartitionCounts().size(),
-                plannedTopology.producers().size(),
-                plannedTopology.consumers().size(),
-                plannedTopology.activeProducerWorkerCount());
+        int topicCount = plannedTopology.topicPartitionCounts().size();
+        String partDesc = topicCount == 1
+                ? CoordinatorLog.plural(partitionsPerTopic, "partition")
+                : partitionsPerTopic + " partitions/topic";
+        log.info("    Topology: {}, {}, {}, {} ({})",
+                CoordinatorLog.plural(topicCount, "topic"),
+                partDesc,
+                CoordinatorLog.plural(plannedTopology.producers().size(), "producer"),
+                CoordinatorLog.plural(plannedTopology.consumers().size(), "consumer"),
+                CoordinatorLog.plural(Math.max(1, plannedTopology.workers().size()), "worker"));
     }
 
     /**
@@ -515,26 +559,32 @@ public abstract class BaseEngine implements AutoCloseable {
             String topic = topicNames.get(i);
             cluster.createTopic(topic, topicPartitionCounts.get(topic), configOverrides);
 
-            if (i < 10) {
-                log.info("Created topic {}", topic);
-            } else if (i == 10) {
-                log.info("Created topic {} (only prints first 10)...", topic);
-            }
-
-            if ((i + 1) % progressInterval == 0 || i + 1 == count) {
-                log.info("Created {}/{} topics", i + 1, count);
+            if (count > 20 && (i + 1) % progressInterval == 0 && i + 1 < count) {
+                log.info("    Created {}/{} topics...", i + 1, count);
             }
         }
-        // Allow metadata propagation before creating producers and consumers.
         if (count > 0) {
+            log.info("    Created {}", CoordinatorLog.summarizeTopics(topicNames));
+            // Allow metadata propagation before creating producers and consumers.
             sleep(5000);
         }
         return allTopics;
     }
 
     protected void createProducers() throws IOException {
+        createProducers(null);
+    }
+
+    /** Creates all planned producers, appending an optional parenthetical note (e.g. build rate). */
+    protected void createProducers(String note) throws IOException {
+        int producerCount = plannedTopology.producers().size();
+        int workerCount = Math.max(1, plannedTopology.activeProducerWorkerCount());
+        String suffix = (note != null && !note.isBlank()) ? " (" + note + ")" : "";
+        log.info("    Starting {} across {}{}...",
+                CoordinatorLog.plural(producerCount, "producer"),
+                CoordinatorLog.plural(workerCount, "worker"),
+                suffix);
         worker.createProducers(plannedTopology.producers());
-        log.info("Created {} producers", plannedTopology.producers().size());
     }
 
     protected void createConsumers() throws IOException {
@@ -546,6 +596,14 @@ public abstract class BaseEngine implements AutoCloseable {
                 plannedTopology.consumerProcParallelism(),
                 plannedTopology.consumerProcMode(),
                 plannedTopology.consumerProcCapacity());
+
+        long workerCount = Math.max(1L, consumerSet.consumers().stream()
+                .map(dev.dimster.worker.topology.VirtualConsumer::worker)
+                .distinct()
+                .count());
+        log.info("    Starting {} across {}...",
+                CoordinatorLog.plural(consumerSet.consumers().size(), "consumer"),
+                CoordinatorLog.plural(workerCount, "worker"));
 
         if (consumerSet.consumerType() == ConsumerType.SHARE_GROUP) {
             // Each unique (topic, group) needs the share group registered once on the
@@ -563,7 +621,6 @@ public abstract class BaseEngine implements AutoCloseable {
         }
 
         worker.createConsumers(consumerSet);
-        log.info("Created {} consumers", consumerSet.consumers().size());
     }
 
     /**

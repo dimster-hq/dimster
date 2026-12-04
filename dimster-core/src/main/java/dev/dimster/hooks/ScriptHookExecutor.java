@@ -1,5 +1,6 @@
 package dev.dimster.hooks;
 
+import dev.dimster.utils.CoordinatorLog;
 import dev.dimster.utils.StopRequestedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -33,7 +34,8 @@ public class ScriptHookExecutor implements HookExecutor {
     private final Map<String, Path> scripts;
 
     public ScriptHookExecutor(Map<String, Path> scripts) {
-        this.scripts = Map.copyOf(scripts);
+        // Preserve insertion order (TreeMap-sorted by install()) for predictable startup logging.
+        this.scripts = Collections.unmodifiableMap(new LinkedHashMap<>(scripts));
     }
 
     /**
@@ -57,7 +59,7 @@ public class ScriptHookExecutor implements HookExecutor {
                     throw new IOException("Cannot make hook script executable: " + path);
                 }
                 installed.put(e.getKey(), path);
-                log.info("Installed hook script '{}' as {}", e.getKey(), path);
+                log.debug("Installed hook script '{}' as {}", e.getKey(), path);
             }
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to install hook scripts into " + dir, e);
@@ -68,6 +70,11 @@ public class ScriptHookExecutor implements HookExecutor {
     @Override
     public boolean hasScript(String script) {
         return scripts.containsKey(script);
+    }
+
+    @Override
+    public Set<String> scriptNames() {
+        return scripts.keySet();
     }
 
     @Override
@@ -100,12 +107,12 @@ public class ScriptHookExecutor implements HookExecutor {
         try {
             while (!process.waitFor(1, TimeUnit.SECONDS)) {
                 if (stopRequested.get()) {
-                    log.warn("[hook {}] stop requested, killing the hook", hook.script);
+                    log.warn("    Hook '{}' interrupted by stop request, killing it", hook.script);
                     kill(process);
                     throw new StopRequestedException();
                 }
                 if (System.nanoTime() >= deadline) {
-                    log.warn("[hook {}] timed out after {}s, killing it", hook.script, hook.timeoutSeconds);
+                    log.warn("    Hook '{}' timed out after {}s, killing it", hook.script, hook.timeoutSeconds);
                     kill(process);
                     timedOut = true;
                     break;
@@ -131,7 +138,7 @@ public class ScriptHookExecutor implements HookExecutor {
             try (var in = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = in.readLine()) != null) {
-                    log.info("[hook {}] {}", name, line);
+                    log.info("{}{}", CoordinatorLog.HOOK_OUTPUT_PREFIX, line);
                     synchronized (tail) {
                         tail.addLast(line);
                         if (tail.size() > OUTPUT_TAIL_LINES) tail.removeFirst();

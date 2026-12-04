@@ -10,6 +10,7 @@ import dev.dimster.TestResult;
 import dev.dimster.kafka.KafkaConfig;
 import dev.dimster.kafka.KafkaConsumerWrapper;
 import dev.dimster.metrics.BrokerLagSampler;
+import dev.dimster.utils.CoordinatorLog;
 import dev.dimster.utils.StopRequestedException;
 import dev.dimster.worker.Worker;
 import dev.dimster.worker.topology.TopologyPlanner;
@@ -87,6 +88,9 @@ public class DrainBacklogEngine extends BaseEngine {
      */
     private final Map<String, ReusableBacklog> backlogs = new LinkedHashMap<>();
 
+    /** Tracks whether the drain-table column legend has already been printed for the current workload. */
+    private boolean drainLegendPrinted;
+
     public DrainBacklogEngine(DrainBacklogWorkload workload, Worker worker, TopologyPlanner topologyPlanner,
                               KafkaConfig fileKafkaConfig, AtomicBoolean stopRequested) {
         super(worker, topologyPlanner, stopRequested);
@@ -121,6 +125,7 @@ public class DrainBacklogEngine extends BaseEngine {
         // a previously built backlog. A resumed run picks retained backlogs up
         // from the partial result (and re-checks they are intact before using them).
         backlogs.clear();
+        drainLegendPrinted = false;
         boolean reuseTopic = workload.drainBacklogConfig.reuseTopic;
         boolean reuse = workload.drainBacklogConfig.reuseBacklog || reuseTopic;
         boolean preBuild = workload.drainBacklogConfig.preBuildBacklogs;
@@ -154,15 +159,18 @@ public class DrainBacklogEngine extends BaseEngine {
                             return sr;
                         });
 
-                log.info("--- Drain-backlog test {}/{}: {} ---", i + 1, totalTests, point.label());
-                log.info("Merged workload:\n{}", point.toLogString());
-
                 String identity = reuse ? identities.get(i) : null;
-                // Unrecorded, and outside the scenario's time window.
+                // Unrecorded, and outside the scenario's time window and test point envelope.
                 if (warmUpPending) {
                     warmUpPending = false;
                     warmUp(point, i, totalTests, identity);
                 }
+
+                long testPointStartNanos = System.nanoTime();
+                CoordinatorLog.logSectionStart(log, CoordinatorLog.testPointStartTitle(
+                        i, totalTests, point.label(),
+                        point.scenarioName(), point.scenarioIndex(), point.totalScenarios()));
+                CoordinatorLog.logConfig(log, point.toLogString());
 
                 // Stamp the scenario boundary the first time we touch it, then
                 // refresh the end after every test so the exporter knows the
@@ -179,17 +187,6 @@ public class DrainBacklogEngine extends BaseEngine {
                 DrainBacklogResult.TestOutcome outcome = runSingleTest(point, i, totalTests, identity, false);
                 scenarioResult.endTime = currentScenarioTimestamp();
                 scenarioResult.tests.add(outcome);
-
-                log.info("    Result: {}MB backlog {}, drained in {}s (producer rate during drain: {})",
-                        outcome.drain.backlogSizeBytes / 1_000_000,
-                        outcome.drain.reusedBacklogFrom != null
-                                ? "reused, drained first by test point " + (outcome.drain.reusedBacklogFrom + 1)
-                                : outcome.drain.reusedTopic != null
-                                        ? "found in kept topics"
-                                        : "built in " + outcome.drain.buildDurationMs / 1000 + "s"
-                                                + (preBuild ? " upfront" : reuse ? " before the test point" : ""),
-                        outcome.drain.drainDurationMs / 1000,
-                        outcome.drain.backlogProducerRate <= 0 ? "paused" : outcome.drain.backlogProducerRate + " msg/s");
 
                 // Keep only backlogs still needed by later test points.
                 if (reuse) {
@@ -211,7 +208,16 @@ public class DrainBacklogEngine extends BaseEngine {
                     checkpointCallback.onTestPointCompleted(i, result);
                 }
 
-                cooldownBetweenTests(workload.engineConfig.cooldownMinutes, point, i, totalTests, retain);
+                teardownTestPoint(point, i, totalTests, retain);
+
+                long testPointElapsedMs = (System.nanoTime() - testPointStartNanos) / 1_000_000L;
+                String headline = outcome.drain.endedBy == DrainCompletion.EndedBy.TIMEOUT
+                        ? "timed out (" + outcome.drain.drainTimeoutMinutes + "m)"
+                        : "drained in " + (outcome.drain.drainDurationMs / 1000) + "s";
+                CoordinatorLog.logSectionEnd(log, CoordinatorLog.testPointEndTitle(
+                        i, totalTests, point.label(), headline, testPointElapsedMs));
+
+                cooldownAfterTestPoint(workload.engineConfig.cooldownMinutes, i, totalTests);
             }
         } catch (StopRequestedException e) {
             // Surface the stop to BenchmarkRunner so it does not treat the
@@ -261,7 +267,8 @@ public class DrainBacklogEngine extends BaseEngine {
         List<BacklogReuse.PreBuildEntry> plan = BacklogReuse.preBuildPlan(identities, startTestPoint);
         if (plan.isEmpty()) return;
 
-        log.info("===== Pre-building {} distinct backlog(s) before test points =====", plan.size());
+        long preBuildStartNanos = System.nanoTime();
+        CoordinatorLog.logSectionStart(log, "PRE-BUILD START: " + CoordinatorLog.plural(plan.size(), "distinct backlog"));
         int builtCount = 0;
         int reusedCount = 0;
 
@@ -271,10 +278,12 @@ public class DrainBacklogEngine extends BaseEngine {
             TestPoint point = allPoints.get(entry.firstTestPoint());
             String identity = entry.identity();
 
+            CoordinatorLog.logSubPhase(log, String.format("Backlog %d/%d (first used by test point %d: %s)",
+                    k + 1, plan.size(), entry.firstTestPoint() + 1, point.label()));
+
             connect(point);
             if (reusableBacklogFor(identity) != null) {
-                log.info("----- Pre-build {}/{} (first used by test point {}): existing backlog intact, skipping build -----",
-                        k + 1, plan.size(), entry.firstTestPoint() + 1);
+                log.info("    Existing backlog intact — skipping build");
                 reusedCount++;
                 continue;
             }
@@ -288,25 +297,20 @@ public class DrainBacklogEngine extends BaseEngine {
                 continue;
             }
 
-            log.info("----- Pre-building backlog {}/{} (first used by test point {}: {}) -----",
-                    k + 1, plan.size(), entry.firstTestPoint() + 1, point.label());
             buildAndStoreBacklog(point, entry.firstTestPoint(), identity, keptTopics, false, true,
                     point.label() + " (pre-build " + (k + 1) + "/" + plan.size() + ")");
             builtCount++;
         }
 
         int cooldownSeconds = workload.drainBacklogConfig.preBuildBacklogCooldownSeconds;
-        if (builtCount == 0) {
-            log.info("===== Pre-build complete (0 built, {} reused): all backlogs already present, skipping cooldown =====",
-                    reusedCount);
-        } else if (cooldownSeconds > 0 && !stopRequested.get()) {
-            log.info("===== Pre-build complete ({} built, {} reused): waiting {}s cooldown before test points =====",
-                    builtCount, reusedCount, cooldownSeconds);
+        if (builtCount > 0 && cooldownSeconds > 0 && !stopRequested.get()) {
+            CoordinatorLog.logSubPhase(log, "Cooldown");
+            log.info("    Waiting {} before test points...", CoordinatorLog.formatSeconds(cooldownSeconds));
             sleepPreBuildCooldown(cooldownSeconds * 1000L);
-        } else {
-            log.info("===== Pre-build complete ({} built, {} reused): cooldown disabled =====",
-                    builtCount, reusedCount);
         }
+        long preBuildElapsedMs = (System.nanoTime() - preBuildStartNanos) / 1_000_000L;
+        CoordinatorLog.logSectionEnd(log, String.format("PRE-BUILD END: %d built, %d reused (%s)",
+                builtCount, reusedCount, CoordinatorLog.formatDuration(preBuildElapsedMs)));
     }
 
     /** Post-prebuild cooldown wait. Protected so tests can observe its duration without sleeping. */
@@ -333,14 +337,18 @@ public class DrainBacklogEngine extends BaseEngine {
      * than a build.
      */
     private void warmUp(TestPoint point, int index, int totalTests, String identity) throws Exception {
-        log.info("--- Warm-up for drain-backlog test {}/{}: {} (not recorded) ---", index + 1, totalTests, point.label());
+        long warmUpStartNanos = System.nanoTime();
+        CoordinatorLog.logSectionStart(log, String.format("WARM-UP START: Test point %d/%d (%s, not recorded)",
+                index + 1, totalTests, point.label()));
         if (identity != null) {
             ensureBacklog(point, index, identity, true);
         }
         DrainBacklogResult.TestOutcome outcome = runSingleTest(point, index, totalTests, identity, true);
-        log.info("    Warm-up drained in {}s", outcome.drain.drainDurationMs / 1000);
+        CoordinatorLog.logSubPhase(log, "Teardown");
         releaseTestPointResources(allRetainedTopics());
-        log.info("----- WARM-UP DRAIN COMPLETE -----");
+        long elapsedMs = (System.nanoTime() - warmUpStartNanos) / 1_000_000L;
+        CoordinatorLog.logSectionEnd(log, String.format("WARM-UP END: drained in %ds (%s)",
+                outcome.drain.drainDurationMs / 1000, CoordinatorLog.formatDuration(elapsedMs)));
     }
 
     /**
@@ -353,6 +361,7 @@ public class DrainBacklogEngine extends BaseEngine {
         String label = warmUp ? point.label() + " (warm-up)" : point.label();
 
         connect(point);
+        CoordinatorLog.logSubPhase(log, "Setup");
         // With reuse, ensureBacklog built it before the test point.
         ReusableBacklog reused = identity != null ? reusableBacklogFor(identity) : null;
         if (identity != null && reused == null) {
@@ -372,9 +381,12 @@ public class DrainBacklogEngine extends BaseEngine {
 
         if (reused != null) {
             enableClientMetrics();
-            log.info("----- Draining the backlog {}: {} messages -----", describe(reused), reused.records);
             priorRecords = reused.records;
             backlogMessages = point.consumerGroupsPerTopic() * reused.records;
+            long reusedMB = (backlogMessages * point.messageSize()) / 1_000_000L;
+            log.info("    Backlog: {} records, {} MB — {}",
+                    CoordinatorLog.formatCount(reused.records), CoordinatorLog.formatCount(reusedMB),
+                    describe(reused));
             ReusableBacklog.Provenance provenance = reused.recordDrain(index, warmUp);
             if (provenance != null) {
                 drainData.reusedBacklogFrom = provenance.reusedFrom();
@@ -392,23 +404,14 @@ public class DrainBacklogEngine extends BaseEngine {
         }
         long backlogSizeBytes = backlogMessages * point.messageSize();
 
-        // === DRAIN PHASE ===
-        // A warm-up's drain is marked as such, ending with WARM-UP DRAIN COMPLETE (see warmUp).
+        // === PRE-DRAIN & DRAIN PHASE ===
         if (dbc.backlogProducerRate > 0) {
             worker.adjustPublishRate(dbc.backlogProducerRate);
-            if (warmUp) {
-                log.info("----- WARM-UP DRAIN START (producer rate: {} msg/s) -----", dbc.backlogProducerRate);
-            } else {
-                log.info("----- Draining backlog (producer rate: {} msg/s) -----", dbc.backlogProducerRate);
-            }
-        } else {
-            if (reused == null) {
-                worker.pauseProducers();
-                worker.flushProducers();
-                backlogMessages = Math.max(0, point.consumerGroupsPerTopic() * worker.getCountersStats().messagesSent());
-                backlogSizeBytes = backlogMessages * point.messageSize();
-            }
-            log.info(warmUp ? "----- WARM-UP DRAIN START -----" : "----- Draining backlog (producers paused) -----");
+        } else if (reused == null) {
+            worker.pauseProducers();
+            worker.flushProducers();
+            backlogMessages = Math.max(0, point.consumerGroupsPerTopic() * worker.getCountersStats().messagesSent());
+            backlogSizeBytes = backlogMessages * point.messageSize();
         }
 
         // Hooks get the cluster to the state each drain should start from
@@ -417,12 +420,13 @@ public class DrainBacklogEngine extends BaseEngine {
         if (!warmUp) {
             runHooks(HookPoint.BEFORE_DRAIN, point, index, totalTests, backlogTopics);
         }
+        CoordinatorLog.logSubPhase(log, "Pre-drain");
         if (identity != null || hasHooks(HookPoint.BEFORE_DRAIN)) {
             cluster.awaitSettled(allTopics,
                     java.time.Duration.ofMinutes(workload.drainBacklogConfig.settleTimeoutMinutes), stopRequested);
         }
 
-        log.info("Pausing {}s before starting consumers", PRE_DRAIN_PAUSE_MS / 1000);
+        log.info("    Pausing {}s before starting consumers...", PRE_DRAIN_PAUSE_MS / 1000);
         sleep(PRE_DRAIN_PAUSE_MS);
 
         // Create consumers now that backlog is built — topology was already planned upfront
@@ -439,10 +443,15 @@ public class DrainBacklogEngine extends BaseEngine {
             // The expected count assumes one output row per input row: a
             // filtering query never reaches it, so needs drainIdleSeconds
             // (see DrainCompletion).
-            log.info("Starting the Flink job to drain the backlog");
+            log.info("    Starting Flink job to drain the backlog...");
             startFlink(point);
             flinkRunningAt = System.currentTimeMillis();
         }
+
+        String drainModeDesc = dbc.backlogProducerRate > 0
+                ? "producer rate: " + CoordinatorLog.formatCount(dbc.backlogProducerRate) + " msg/s"
+                : "producers paused";
+        CoordinatorLog.logSubPhase(log, (warmUp ? "Warm-up drain" : "Drain") + " (" + drainModeDesc + ")");
 
         // Extract unique group names for broker lag reporting
         Set<String> groupNames = plannedTopology.consumers().stream()
@@ -461,7 +470,8 @@ public class DrainBacklogEngine extends BaseEngine {
         } else {
             long consumersReady = System.currentTimeMillis();
             drainStart = awaitFirstReceive(dbc.drainTimeoutMinutes, dbc.drainIdleSeconds);
-            log.info("    First message received {}ms after consumers ready", drainStart - consumersReady);
+            log.info("    First message received {} after consumers ready",
+                    CoordinatorLog.formatDuration(drainStart - consumersReady));
         }
         // Restart the sample clock so the first drain sample excludes the join wait.
         long oldTime = resetSampleClock();
@@ -469,17 +479,21 @@ public class DrainBacklogEngine extends BaseEngine {
                 worker.getCountersStats().messagesReceived(), DRAINED_THRESHOLD_MSGS,
                 dbc.drainIdleSeconds, dbc.drainTimeoutMinutes);
 
-        String lagDescription = isShareGroup
-                ? "broker-reported share group lag"
-                : "broker-reported consumer group lag (LogEndOffset - CommittedOffset)";
-        log.info("    'expect recv' = total sent x {} consumer group(s){}", point.consumerGroupsPerTopic(),
-                priorRecords > 0 ? " (total sent includes the " + priorRecords + " reused backlog records)" : "");
-        log.info("    'lag' = {}, fetched each sample via admin API, waiting up to {}s; a slower fetch shows the"
-                        + " previous value with its age '(Ns)', '?' = last fetch failed", lagDescription,
-                BrokerLagSampler.DEFAULT_MAX_WAIT_MS / 1000);
-        if (dbc.drainIdleSeconds > 0) {
-            log.info("    The drain also ends after {}s without a message, at the last message received;"
-                    + " with a filter, 'backlog' counts filtered records too and stays above 0", dbc.drainIdleSeconds);
+        if (!drainLegendPrinted) {
+            drainLegendPrinted = true;
+            String lagDescription = isShareGroup
+                    ? "broker-reported share group lag"
+                    : "broker-reported consumer group lag (LogEndOffset - CommittedOffset)";
+            log.info("    'expect recv' = total sent x {} consumer group(s){}", point.consumerGroupsPerTopic(),
+                    priorRecords > 0 ? " (total sent includes the " + CoordinatorLog.formatCount(priorRecords)
+                            + " reused backlog records)" : "");
+            log.info("    'lag' = {}, fetched each sample via admin API, waiting up to {}s; a slower fetch shows the"
+                            + " previous value with its age '(Ns)', '?' = last fetch failed", lagDescription,
+                    BrokerLagSampler.DEFAULT_MAX_WAIT_MS / 1000);
+            if (dbc.drainIdleSeconds > 0) {
+                log.info("    The drain also ends after {}s without a message, at the last message received;"
+                        + " with a filter, 'backlog' counts filtered records too and stays above 0", dbc.drainIdleSeconds);
+            }
         }
         log.info(String.format("    %12s %12s %14s %14s %14s %12s %10s %14s",
                 "pub msg/s", "cons msg/s", "total sent", "expect recv", "total recv", "backlog", "backlog MB", "lag"));
@@ -544,7 +558,9 @@ public class DrainBacklogEngine extends BaseEngine {
                     end = completion.observe(periodEndMs, currentBacklog, totalRecv).orElse(null);
                 }
                 if (end != null) {
-                    logDrainEnd(end, dbc, drainStart, currentBacklog);
+                    String originDesc = formatOriginForLog(drainData, buildDuration,
+                            workload.drainBacklogConfig.preBuildBacklogs, identity != null);
+                    logDrainEnd(end, dbc, drainStart, currentBacklog, backlogSizeBytes, originDesc, warmUp);
                     break;
                 }
             }
@@ -587,24 +603,51 @@ public class DrainBacklogEngine extends BaseEngine {
         return outcome;
     }
 
-    /** Logs how a drain ended. */
+    /** Logs how a drain ended, including backlog size and provenance on normal drains. */
     private static void logDrainEnd(DrainCompletion.End end, DrainBacklogConfig dbc, long drainStart,
-                                    long remaining) {
+                                    long remaining, long backlogSizeBytes, String originDesc, boolean warmUp) {
         long seconds = (end.atMs() - drainStart) / 1000;
+        String producerDesc = dbc.backlogProducerRate <= 0
+                ? "producers paused"
+                : "producer rate " + CoordinatorLog.formatCount(dbc.backlogProducerRate) + " msg/s";
         switch (end.endedBy()) {
-            case RECORDS -> log.info("    Backlog drained in {}s", seconds);
+            case RECORDS -> {
+                if (warmUp) {
+                    log.info("    Backlog drained in {}s", seconds);
+                } else {
+                    log.info("    Backlog drained in {}s ({} MB, {}, {})",
+                            seconds, CoordinatorLog.formatCount(backlogSizeBytes / 1_000_000L),
+                            originDesc, producerDesc);
+                }
+            }
             case IDLE -> {
                 if (end.atMs() == drainStart) {
                     log.warn("    No message reached the consumers during the drain ({}s without one):"
                             + " recording a drain of 0s", dbc.drainIdleSeconds);
                 } else {
                     log.info("    Backlog drained in {}s, at the last message received ({}s without one"
-                            + " since; {} expected records not received)", seconds, dbc.drainIdleSeconds, remaining);
+                            + " since; {} expected records not received)",
+                            seconds, dbc.drainIdleSeconds, CoordinatorLog.formatCount(remaining));
                 }
             }
             case TIMEOUT -> log.warn("    Drain timeout reached ({}m), aborting with {} messages remaining",
-                    dbc.drainTimeoutMinutes, remaining);
+                    dbc.drainTimeoutMinutes, CoordinatorLog.formatCount(remaining));
         }
+    }
+
+    private static String formatOriginForLog(DrainBacklogResult.DrainData drainData, long buildDurationMs,
+                                             boolean preBuild, boolean reuse) {
+        if (drainData.reusedBacklogFrom != null) {
+            return "reused";
+        }
+        if (Boolean.TRUE.equals(drainData.reusedTopic)) {
+            return "kept topics";
+        }
+        String timing = CoordinatorLog.formatDuration(buildDurationMs);
+        if (preBuild) {
+            return "built upfront in " + timing;
+        }
+        return reuse ? "built before test point in " + timing : "built in " + timing;
     }
 
     /**
@@ -617,14 +660,13 @@ public class DrainBacklogEngine extends BaseEngine {
     private long buildBacklog(TestPoint point, DrainBacklogConfig dbc, double buildRate,
                               TestResult.PerformanceResults perf, DrainBacklogResult.DrainData drainData)
             throws IOException {
-        createProducers();
+        createProducers("build rate: " + CoordinatorLog.formatCount((long) buildRate) + " msg/s");
         waitForClientsReady("PRODUCER", 60);
 
         // Enable per-partition/per-consumer metrics before producers start sending,
         // so build-phase sends populate the per-partition counters for Prometheus.
         enableClientMetrics();
 
-        log.info("Starting producers at build rate: {} msg/s", buildRate);
         worker.startLoad(new ProducerWorkAssignment(
                 buildRate, point.messageDistributor(),
                 point.partitionsPerTopic(), point.messageDistributorSkew()));
@@ -646,9 +688,10 @@ public class DrainBacklogEngine extends BaseEngine {
         long requestedBacklogMessages = dbc.backlogMessages;
         long requestedBacklogSize = (long) (dbc.backlogSizeGB * 1_000_000_000.0);
         if (targetByMessages) {
-            log.info("----- Building backlog (target: {} messages) -----", requestedBacklogMessages);
+            CoordinatorLog.logSubPhase(log, "Building backlog (target: "
+                    + CoordinatorLog.formatCount(requestedBacklogMessages) + " messages)");
         } else {
-            log.info("----- Building backlog (target: {} GB) -----", dbc.backlogSizeGB);
+            CoordinatorLog.logSubPhase(log, "Building backlog (target: " + dbc.backlogSizeGB + " GB)");
         }
         long buildStart = System.currentTimeMillis();
 
@@ -696,9 +739,10 @@ public class DrainBacklogEngine extends BaseEngine {
         throwOnStopRequested(stopRequested);
 
         drainData.buildDurationMs = System.currentTimeMillis() - buildStart;
-        log.info("    Backlog built: {} messages, {}MB in {}s",
-                backlogMessages, backlogMessages * point.messageSize() / 1_000_000,
-                drainData.buildDurationMs / 1000);
+        log.info("    Backlog built: {} messages, {} MB in {}",
+                CoordinatorLog.formatCount(backlogMessages),
+                CoordinatorLog.formatCount(backlogMessages * point.messageSize() / 1_000_000),
+                CoordinatorLog.formatDuration(drainData.buildDurationMs));
         return backlogMessages;
     }
 
@@ -730,8 +774,8 @@ public class DrainBacklogEngine extends BaseEngine {
         List<String> keptTopics = workload.drainBacklogConfig.reuseTopic
                 ? TopicReuse.topicNames(point, cluster.persistentTopicPrefix(), identity) : null;
         if (keptTopics != null && adoptKeptBacklog(point, index, identity, keptTopics, forWarmUp, false)) return;
-        log.info("----- Building the backlog {} {} (not part of any test point) -----",
-                forWarmUp ? "for the warm-up of test point" : "before test point", index + 1);
+        CoordinatorLog.logSubPhase(log, "Building reusable backlog ("
+                + (forWarmUp ? "for warm-up of test point " : "before test point ") + (index + 1) + ")");
         buildAndStoreBacklog(point, index, identity, keptTopics, forWarmUp, false,
                 point.label() + (forWarmUp ? " (warm-up backlog build)" : " (backlog build)"));
     }
@@ -769,12 +813,12 @@ public class DrainBacklogEngine extends BaseEngine {
                 allPresent ? cluster.endOffsets(topics) : Map.of());
         switch (assessment) {
             case TopicReuse.Absent absent -> {
-                log.info("No kept backlog in {}: building it", topics);
+                log.info("    Kept topic {} absent — building", CoordinatorLog.compactTopics(topics));
                 return false;
             }
             case TopicReuse.Unusable unusable -> {
-                log.warn("Cannot drain the kept backlog in {} ({}): deleting and rebuilding it",
-                        topics, unusable.reason());
+                log.warn("    Cannot drain kept backlog in {} ({}) — deleting and rebuilding",
+                        CoordinatorLog.compactTopics(topics), unusable.reason());
                 cluster.deleteTopics(present);
                 return false;
             }
@@ -785,8 +829,8 @@ public class DrainBacklogEngine extends BaseEngine {
                 adopted.preBuilt = preBuilt;
                 adopted.adopted = true;
                 backlogs.put(identity, adopted);
-                log.info("----- Found a complete kept backlog in {}: {} records, no build needed -----",
-                        topics, usable.records());
+                log.info("    Found complete kept backlog in {}: {} records — skipping build",
+                        CoordinatorLog.compactTopics(topics), CoordinatorLog.formatCount(usable.records()));
                 return true;
             }
         }
@@ -815,7 +859,7 @@ public class DrainBacklogEngine extends BaseEngine {
         long recordsSent = worker.getCountersStats().messagesSent();
         // Producers are no longer needed: close them before reading end offsets
         // so no client can flush buffered batches or append after recording.
-        log.info("Stopping build producers");
+        log.info("    Stopping build producers and settling offsets...");
         worker.stopAll();
         if (!stopRequested.get()) {
             worker.awaitStopComplete(java.time.Duration.ofMinutes(5));
@@ -851,9 +895,10 @@ public class DrainBacklogEngine extends BaseEngine {
     /** A backlog's origin, for log lines. */
     private static String describe(ReusableBacklog b) {
         if (b.adopted) {
+            String compact = CoordinatorLog.compactTopics(b.topics);
             return b.preBuilt
-                    ? "kept in " + b.topics + ", pre-checked before test points"
-                    : "kept in " + b.topics + ", found before " + (b.builtForWarmUp ? "the warm-up of " : "")
+                    ? "kept in " + compact + ", pre-checked before test points"
+                    : "kept in " + compact + ", found before " + (b.builtForWarmUp ? "the warm-up of " : "")
                             + "test point " + (b.builtAtTestPoint + 1);
         }
         if (b.preBuilt) {
@@ -890,8 +935,7 @@ public class DrainBacklogEngine extends BaseEngine {
     private PreparedTopics prepareTopics(TestPoint point, ReusableBacklog reused, List<String> keptTopics,
                                          Set<String> keepOnCluster, String identity, String label) throws Exception {
         Set<String> existingInputTopics = reused != null ? Set.copyOf(reused.topics) : Set.of();
-        cluster.deleteTestTopics(keepOnCluster);
-        cluster.deleteTestGroups();
+        cleanupLeftovers(keepOnCluster);
         cancelLeftoverFlinkJobs(point);
 
         throwOnStopRequested(stopRequested);
@@ -932,7 +976,7 @@ public class DrainBacklogEngine extends BaseEngine {
         if (candidate == null) {
             if (!workload.drainBacklogConfig.preBuildBacklogs && !backlogs.isEmpty()) {
                 ReusableBacklog previous = backlogs.values().iterator().next();
-                log.info("Build settings differ from the backlog {}: building a new backlog", describe(previous));
+                log.info("    Build settings differ from backlog {} — building a new backlog", describe(previous));
             }
             return null;
         }
@@ -974,11 +1018,11 @@ public class DrainBacklogEngine extends BaseEngine {
             // the records consumers will read; keep the producer ack count instead.
             b.records = recordsSent;
             log.info("    Backlog kept for reuse: {} records acked by transactional producers (end offsets total {})",
-                    recordsSent, offsetTotal);
+                    CoordinatorLog.formatCount(recordsSent), CoordinatorLog.formatCount(offsetTotal));
         } else {
             b.records = offsetTotal;
-            log.info("    Backlog kept for reuse: {} records in topics ({} records acked by producers)",
-                    offsetTotal, recordsSent);
+            log.info("    Backlog kept for reuse: {} records ({} acked)",
+                    CoordinatorLog.formatCount(offsetTotal), CoordinatorLog.formatCount(recordsSent));
         }
         return b;
     }

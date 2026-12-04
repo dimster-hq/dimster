@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
@@ -26,6 +27,7 @@ import dev.dimster.engines.drainbacklog.DrainBacklogWorkload;
 import dev.dimster.engines.explore.ExploreEngine;
 import dev.dimster.engines.explore.ExploreResult;
 import dev.dimster.engines.explore.ExploreWorkload;
+import dev.dimster.engines.run.RunConfig;
 import dev.dimster.engines.run.RunResult;
 import dev.dimster.engines.run.Workload;
 import dev.dimster.engines.run.WorkloadEngine;
@@ -36,6 +38,7 @@ import dev.dimster.hooks.HookPoint;
 import dev.dimster.hooks.Hooks;
 import dev.dimster.hooks.ScriptHookExecutor;
 import dev.dimster.kafka.KafkaConfig;
+import dev.dimster.utils.CoordinatorLog;
 import dev.dimster.utils.StopRequestedException;
 import dev.dimster.worker.Worker;
 import dev.dimster.worker.topology.JsonFileTopologyRecorder;
@@ -158,7 +161,7 @@ public class BenchmarkRunner {
      */
     public boolean run() {
         resultsDir.mkdirs();
-        log.info("Results will be saved to {}", resultsDir.getAbsolutePath());
+        logRunInitialized();
 
         List<String> workloadNames = new ArrayList<>(workloadYamls.keySet());
 
@@ -228,7 +231,23 @@ public class BenchmarkRunner {
             Checkpoint.delete(outputBase);
             return true;
         } finally {
-            log.info("Benchmark run complete");
+            log.debug("Benchmark run finished");
+        }
+    }
+
+    /** Logs one compact startup summary covering mode, worker topology, results path, and hooks. */
+    private void logRunInitialized() {
+        String workers = topologyPlanner.mode() == TopologyPlanner.WorkerMode.SEPARATED
+                ? String.format("SEPARATED (producers=%s, consumers=%s)",
+                        topologyPlanner.producerWorkers(), topologyPlanner.consumerWorkers())
+                : String.format("MIXED %s", topologyPlanner.allWorkers());
+        log.info("Run initialized: mode={}, workers={}", mode, workers);
+        Set<String> installedHooks = hookExecutor.scriptNames();
+        if (installedHooks.isEmpty()) {
+            log.info("  Results: {}\n", resultsDir.getAbsolutePath());
+        } else {
+            log.info("  Results: {}", resultsDir.getAbsolutePath());
+            log.info("  Hooks installed: {}\n", String.join(", ", installedHooks));
         }
     }
 
@@ -277,13 +296,17 @@ public class BenchmarkRunner {
                                       int startTestPoint, Checkpoint cp) throws Exception {
         WorkloadEngine engine = null;
         try {
+            long workloadStartNanos = System.nanoTime();
             worker.stopAll();
             worker.awaitStopComplete(Duration.ofMinutes(10));
-            log.info("Stopped any running workers");
+            log.debug("Stopped any running workers");
 
             String partialFileName = workloadName + "-" + mode + "-in-progress.json";
 
             Workload workload = yamlMapper.readValue(yaml, Workload.class);
+            RunConfig runDefaults = workload.runConfig != null ? workload.runConfig : new RunConfig();
+            int totalTests = ScenarioExpander.expand(
+                    workload.baseWorkload, workload.scenarios, fileKafkaConfig, null, null, runDefaults).size();
 
             RunResult partialResult = startTestPoint > 0
                     ? loadPartialResult(partialFileName, RunResult.class) : null;
@@ -320,7 +343,7 @@ public class BenchmarkRunner {
             if (activeEngineSink != null) {
                 activeEngineSink.accept(engine);
             }
-            log.info("=============== WORKLOAD : {} ===============", workload.name);
+            CoordinatorLog.logWorkloadStart(log, "RUN", workload.name, totalTests, startTestPoint);
 
             hooks.run(HookPoint.BEFORE_WORKLOAD, HookContext.workload());
             RunResult result = engine.run(startTestPoint, partialResult, callback);
@@ -337,9 +360,11 @@ public class BenchmarkRunner {
                     workloadName, dateFormat.format(new Date()));
             File resultFile = new File(resultsDir, finalFileName);
 
-            log.info("Writing run result into {}", resultFile.getPath());
             jsonWriter.writeValue(resultFile, result);
             deletePartialResult(partialFileName);
+            long elapsedMs = (System.nanoTime() - workloadStartNanos) / 1_000_000L;
+            CoordinatorLog.logWorkloadComplete(log, "RUN", workload.name, elapsedMs,
+                    WorkloadSummaryFormatter.forRun(result), resultFile.getPath());
         } finally {
             if (activeEngineSink != null) {
                 activeEngineSink.accept(null);
@@ -356,13 +381,17 @@ public class BenchmarkRunner {
                                      int startTestPoint, Checkpoint cp) throws Exception {
         ExploreEngine engine = null;
         try {
+            long workloadStartNanos = System.nanoTime();
             worker.stopAll();
             worker.awaitStopComplete(Duration.ofMinutes(10));
-            log.info("Stopped any running workers");
+            log.debug("Stopped any running workers");
 
             String partialFileName = workloadName + "-" + mode + "-in-progress.json";
 
             ExploreWorkload exploreWorkload = yamlMapper.readValue(yaml, ExploreWorkload.class);
+            int totalTests = ScenarioExpander.expand(
+                    exploreWorkload.baseWorkload, exploreWorkload.scenarios, fileKafkaConfig,
+                    exploreWorkload.exploreConfig).size();
 
             ExploreResult partialResult = startTestPoint > 0
                     ? loadPartialResult(partialFileName, ExploreResult.class) : null;
@@ -388,7 +417,7 @@ public class BenchmarkRunner {
             engine.setTopologyRecorder(makeTopologyRecorder(workloadName));
             engine.setHooks(hooks);
             engine.setTopicTag(topicTag);
-            log.info("=============== EXPLORE LIMITS : {} ===============", exploreWorkload.name);
+            CoordinatorLog.logWorkloadStart(log, "EXPLORE LIMITS", exploreWorkload.name, totalTests, startTestPoint);
 
             hooks.run(HookPoint.BEFORE_WORKLOAD, HookContext.workload());
             ExploreResult result = engine.run(startTestPoint, partialResult, callback);
@@ -405,9 +434,11 @@ public class BenchmarkRunner {
                     workloadName, dateFormat.format(new Date()));
             File resultFile = new File(resultsDir, finalFileName);
 
-            log.info("Writing explore result into {}", resultFile.getPath());
             jsonWriter.writeValue(resultFile, result);
             deletePartialResult(partialFileName);
+            long elapsedMs = (System.nanoTime() - workloadStartNanos) / 1_000_000L;
+            CoordinatorLog.logWorkloadComplete(log, "EXPLORE LIMITS", exploreWorkload.name, elapsedMs,
+                    WorkloadSummaryFormatter.forExplore(result), resultFile.getPath());
         } finally {
             if (engine != null) {
                 try { engine.close(); } catch (Exception e) {}
@@ -421,13 +452,16 @@ public class BenchmarkRunner {
                                          int startTestPoint, Checkpoint cp) throws Exception {
         CorrectnessEngine engine = null;
         try {
+            long workloadStartNanos = System.nanoTime();
             worker.stopAll();
             worker.awaitStopComplete(Duration.ofMinutes(10));
-            log.info("Stopped any running workers");
+            log.debug("Stopped any running workers");
 
             String partialFileName = workloadName + "-" + mode + "-in-progress.json";
 
             CorrectnessWorkload correctnessWorkload = yamlMapper.readValue(yaml, CorrectnessWorkload.class);
+            int totalTests = ScenarioExpander.expand(
+                    correctnessWorkload.baseWorkload, correctnessWorkload.scenarios, fileKafkaConfig).size();
 
             CorrectnessResult partialResult = startTestPoint > 0
                     ? loadPartialResult(partialFileName, CorrectnessResult.class) : null;
@@ -459,7 +493,7 @@ public class BenchmarkRunner {
             if (activeEngineSink != null) {
                 activeEngineSink.accept(engine);
             }
-            log.info("=============== CORRECTNESS : {} ===============", correctnessWorkload.name);
+            CoordinatorLog.logWorkloadStart(log, "CORRECTNESS", correctnessWorkload.name, totalTests, startTestPoint);
 
             hooks.run(HookPoint.BEFORE_WORKLOAD, HookContext.workload());
             CorrectnessResult result = engine.run(startTestPoint, partialResult, callback);
@@ -476,9 +510,11 @@ public class BenchmarkRunner {
                     workloadName, dateFormat.format(new Date()));
             File resultFile = new File(resultsDir, finalFileName);
 
-            log.info("Writing correctness result into {}", resultFile.getPath());
             jsonWriter.writeValue(resultFile, result);
             deletePartialResult(partialFileName);
+            long elapsedMs = (System.nanoTime() - workloadStartNanos) / 1_000_000L;
+            CoordinatorLog.logWorkloadComplete(log, "CORRECTNESS", correctnessWorkload.name, elapsedMs,
+                    WorkloadSummaryFormatter.forCorrectness(result), resultFile.getPath());
         } finally {
             if (activeEngineSink != null) {
                 activeEngineSink.accept(null);
@@ -495,13 +531,17 @@ public class BenchmarkRunner {
                                           int startTestPoint, Checkpoint cp) throws Exception {
         DrainBacklogEngine engine = null;
         try {
+            long workloadStartNanos = System.nanoTime();
             worker.stopAll();
             worker.awaitStopComplete(Duration.ofMinutes(10));
-            log.info("Stopped any running workers");
+            log.debug("Stopped any running workers");
 
             String partialFileName = workloadName + "-" + mode + "-in-progress.json";
 
             DrainBacklogWorkload drainWorkload = yamlMapper.readValue(yaml, DrainBacklogWorkload.class);
+            int totalTests = ScenarioExpander.expand(
+                    drainWorkload.baseWorkload, drainWorkload.scenarios, fileKafkaConfig,
+                    drainWorkload.drainBacklogConfig).size();
 
             DrainBacklogResult partialResult = startTestPoint > 0
                     ? loadPartialResult(partialFileName, DrainBacklogResult.class) : null;
@@ -527,7 +567,7 @@ public class BenchmarkRunner {
             engine.setTopologyRecorder(makeTopologyRecorder(workloadName));
             engine.setHooks(hooks);
             engine.setTopicTag(topicTag);
-            log.info("=============== DRAIN-BACKLOG : {} ===============", drainWorkload.name);
+            CoordinatorLog.logWorkloadStart(log, "DRAIN-BACKLOG", drainWorkload.name, totalTests, startTestPoint);
 
             hooks.run(HookPoint.BEFORE_WORKLOAD, HookContext.workload());
             DrainBacklogResult result = engine.run(startTestPoint, partialResult, callback);
@@ -544,9 +584,11 @@ public class BenchmarkRunner {
                     workloadName, dateFormat.format(new Date()));
             File resultFile = new File(resultsDir, finalFileName);
 
-            log.info("Writing drain-backlog result into {}", resultFile.getPath());
             jsonWriter.writeValue(resultFile, result);
             deletePartialResult(partialFileName);
+            long elapsedMs = (System.nanoTime() - workloadStartNanos) / 1_000_000L;
+            CoordinatorLog.logWorkloadComplete(log, "DRAIN-BACKLOG", drainWorkload.name, elapsedMs,
+                    WorkloadSummaryFormatter.forDrainBacklog(result), resultFile.getPath());
         } finally {
             if (engine != null) {
                 try { engine.close(); } catch (Exception e) {}
