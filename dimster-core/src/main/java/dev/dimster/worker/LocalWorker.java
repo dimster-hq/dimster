@@ -646,6 +646,9 @@ public class LocalWorker implements Worker {
      */
     private void submitProducerTask(KafkaProducerWrapper producer, MessageDistributor messageDistributor,
                                     int producerId) {
+        // Initialize the stop flag synchronously before submission so removeProducers()
+        // can look it up via get() without risking a race or creating orphan flags.
+        stopFlagFor(producer.clientName()).set(false);
         long generation = activeProducerGenerations.computeIfAbsent(producer.clientName(),
                 name -> producerGenerationCounter.incrementAndGet());
         Future<?> task = executor.submit(() -> runProducer(
@@ -1229,27 +1232,30 @@ public class LocalWorker implements Worker {
     @Override
     public synchronized void removeProducers(List<String> producerNames) throws IOException {
         if (producerNames.isEmpty()) return;
-        // Phase 1: signal each producer's runProducer task to exit cleanly.
-        // The loop checks its AtomicBoolean flag before and after its rate-limiter sleep.
-        for (String name : producerNames) {
-            stopFlagFor(name).set(true);
-        }
-        unparkProducerTasks(producerNames);
-        waitForProducerTasksToStop(producerNames);
-        // Phase 2: snapshot matching wrappers, drop them from `producers`
-        // before closing (so readers don't see closing-but-still-listed
-        // wrappers), then close in parallel. close() is blocking and flushes
-        // any remaining in-flight sends; doing them concurrently keeps a
-        // many-producer restart from serialising on per-producer flush time.
         Set<String> toRemove = new HashSet<>(producerNames);
-        List<KafkaProducerWrapper> toClose = new ArrayList<>();
-        for (Iterator<KafkaProducerWrapper> it = producers.iterator(); it.hasNext(); ) {
-            KafkaProducerWrapper p = it.next();
-            if (toRemove.contains(p.clientName())) {
-                toClose.add(p);
-                it.remove();
+        // Phase 1: signal only stop flags already registered on this worker so
+        // unowned names never allocate orphan entries in producerStopFlags.
+        for (String name : toRemove) {
+            AtomicBoolean flag = producerStopFlags.get(name);
+            if (flag != null) {
+                flag.set(true);
             }
         }
+        unparkProducerTasks(toRemove);
+        waitForProducerTasksToStop(toRemove);
+        // Phase 2: partition `producers` in one O(P_w) pass (avoiding O(P_w^2)
+        // ArrayList.Iterator.remove() shifting), swap in `kept`, then close in
+        // parallel so many-producer restarts don't serialise on flush time.
+        List<KafkaProducerWrapper> kept = new ArrayList<>(producers.size());
+        List<KafkaProducerWrapper> toClose = new ArrayList<>();
+        for (KafkaProducerWrapper p : producers) {
+            if (toRemove.contains(p.clientName())) {
+                toClose.add(p);
+            } else {
+                kept.add(p);
+            }
+        }
+        producers = kept;
         // Wrap so per-name success / failure logging survives the parallel
         // close (closeInParallel's own catch only carries the label).
         List<AutoCloseable> wrapped = toClose.stream().map(p -> (AutoCloseable) () -> {
@@ -1261,18 +1267,22 @@ public class LocalWorker implements Worker {
             }
         }).toList();
         closeInParallel("producers", wrapped);
-        producerTasks.keySet().removeAll(producerNames);
-        producerThreads.keySet().removeAll(producerNames);
-        pausedProducers.removeAll(producerNames);
-        activeProducerGenerations.keySet().removeAll(producerNames);
-        producerFailures.keySet().removeAll(producerNames);
-        // Clean up producerStopFlags for ALL requested names (including any name whose
-        // wrapper was absent after a failed restart) so a subsequent addProducers starts clean.
-        producerStopFlags.keySet().removeAll(producerNames);
-        updateKafkaMetricsSources();
+        // Remove each name directly (O(K)) instead of removeAll(List), which falls
+        // back to O(P_w * K) linear contains() when map.size() <= list.size().
+        for (String name : toRemove) {
+            producerTasks.remove(name);
+            producerThreads.remove(name);
+            pausedProducers.remove(name);
+            activeProducerGenerations.remove(name);
+            producerFailures.remove(name);
+            producerStopFlags.remove(name);
+        }
+        if (!toClose.isEmpty()) {
+            updateKafkaMetricsSources();
+        }
     }
 
-    private void unparkProducerTasks(List<String> producerNames) {
+    private void unparkProducerTasks(Collection<String> producerNames) {
         for (String name : producerNames) {
             Thread thread = producerThreads.get(name);
             if (thread != null) {
@@ -1288,7 +1298,7 @@ public class LocalWorker implements Worker {
      * Kafka call; in that rare case close() is still attempted and the warning
      * gives the worker log a direct clue about the lifecycle race.
      */
-    private void waitForProducerTasksToStop(List<String> producerNames) {
+    private void waitForProducerTasksToStop(Collection<String> producerNames) {
         long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         for (String name : producerNames) {
             Future<?> task = producerTasks.get(name);
@@ -1356,22 +1366,21 @@ public class LocalWorker implements Worker {
     @Override
     public synchronized void removeConsumers(List<String> consumerNames) throws IOException {
         if (consumerNames.isEmpty()) return;
-        // Drop matching wrappers + matching VirtualConsumer entries from
-        // consumerSet. We rebuild consumerSet rather than mutate so the
-        // record's invariants stay intact.
+        // Partition matching wrappers out of `consumers` in one O(C_w) pass
+        // (avoiding O(C_w^2) ArrayList.Iterator.remove() shifting), swap in the
+        // kept list before closing, then close in parallel.
         Set<String> toRemove = new HashSet<>(consumerNames);
-        // Snapshot matching wrappers and drop them from `consumers` before
-        // closing — readers like getHealth / updateKafkaMetricsSources won't
-        // see closing-but-still-listed wrappers — then close in parallel.
+        List<AutoCloseable> keptWrappers = new ArrayList<>(consumers.size());
         List<AutoCloseable> toClose = new ArrayList<>();
-        for (Iterator<AutoCloseable> it = consumers.iterator(); it.hasNext(); ) {
-            AutoCloseable c = it.next();
+        for (AutoCloseable c : consumers) {
             String name = consumerName(c);
             if (name != null && toRemove.contains(name)) {
                 toClose.add(c);
-                it.remove();
+            } else {
+                keptWrappers.add(c);
             }
         }
+        consumers = keptWrappers;
         // Wrap so per-name success / failure logging survives the parallel
         // close (closeInParallel's own catch only carries the label).
         List<AutoCloseable> wrapped = toClose.stream().map(c -> (AutoCloseable) () -> {
@@ -1385,7 +1394,7 @@ public class LocalWorker implements Worker {
         }).toList();
         closeInParallel("consumers", wrapped);
         if (consumerSet != null) {
-            List<VirtualConsumer> kept = new ArrayList<>();
+            List<VirtualConsumer> kept = new ArrayList<>(consumerSet.consumers().size());
             for (VirtualConsumer vc : consumerSet.consumers()) {
                 if (!toRemove.contains(vc.name())) kept.add(vc);
             }
@@ -1393,7 +1402,9 @@ public class LocalWorker implements Worker {
                     consumerSet.consumerProcMsMin(), consumerSet.consumerProcMsMax(), consumerSet.consumerProcParallelism(),
                     consumerSet.consumerProcMode(), consumerSet.consumerProcCapacity());
         }
-        updateKafkaMetricsSources();
+        if (!toClose.isEmpty()) {
+            updateKafkaMetricsSources();
+        }
     }
 
     @Override

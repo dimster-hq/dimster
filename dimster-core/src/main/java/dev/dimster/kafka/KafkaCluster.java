@@ -7,6 +7,7 @@ import dev.dimster.spi.kafka.GroupKind;
 import dev.dimster.spi.kafka.RawAdmin;
 import dev.dimster.utils.CoordinatorLog;
 import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.TopicPartition;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -304,12 +305,49 @@ public class KafkaCluster implements AutoCloseable {
      * Total lag summed across the given groups and all their partitions.
      * Unlike {@link #getConsumerGroupLag} and {@link #getShareGroupLag}, it
      * throws if any query fails, so callers can tell a failure from no lag.
+     *
+     * <p>Uses batched multi-group admin queries and deduplicates partitions
+     * across groups before fetching end offsets so polling issues O(1) batched
+     * RPCs instead of O(G) serial offset/ListOffsets pairs.
      */
     public long totalGroupLag(Collection<String> groupNames, boolean shareGroups) {
+        if (groupNames.isEmpty()) {
+            return 0;
+        }
+        if (shareGroups) {
+            long total = 0;
+            for (Map<TopicPartition, Long> lagByPartition : admin.shareGroupLag(groupNames).values()) {
+                if (lagByPartition == null) {
+                    continue;
+                }
+                for (long lag : lagByPartition.values()) {
+                    total += lag;
+                }
+            }
+            return total;
+        }
+
+        Map<String, Map<TopicPartition, OffsetAndMetadata>> committedByGroup = admin.committedOffsets(groupNames);
+        Set<TopicPartition> allPartitions = new HashSet<>();
+        for (Map<TopicPartition, OffsetAndMetadata> committed : committedByGroup.values()) {
+            if (committed != null && !committed.isEmpty()) {
+                allPartitions.addAll(committed.keySet());
+            }
+        }
+        if (allPartitions.isEmpty()) {
+            return 0;
+        }
+        Map<TopicPartition, Long> endOffsets = admin.endOffsets(allPartitions);
         long total = 0;
-        for (String group : groupNames) {
-            Map<TopicPartition, Long> lag = shareGroups ? admin.shareGroupLag(group) : consumerGroupLag(group);
-            total += lag.values().stream().mapToLong(Long::longValue).sum();
+        for (Map<TopicPartition, OffsetAndMetadata> committed : committedByGroup.values()) {
+            if (committed == null || committed.isEmpty()) {
+                continue;
+            }
+            for (var entry : committed.entrySet()) {
+                long committedOffset = entry.getValue() != null ? entry.getValue().offset() : 0;
+                long endOffset = endOffsets.getOrDefault(entry.getKey(), 0L);
+                total += Math.max(0L, endOffset - committedOffset);
+            }
         }
         return total;
     }

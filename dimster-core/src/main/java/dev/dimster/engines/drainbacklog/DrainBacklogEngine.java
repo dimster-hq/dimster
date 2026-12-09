@@ -87,6 +87,13 @@ public class DrainBacklogEngine extends BaseEngine {
      * is on, in which case it holds every distinct backlog still needed by later points.
      */
     private final Map<String, ReusableBacklog> backlogs = new LinkedHashMap<>();
+    /**
+     * Reference-counted union of topics across {@link #backlogs}, maintained
+     * incrementally so {@link #allRetainedTopics()} is O(1) instead of rebuilding
+     * the union on every backlog build and test point.
+     */
+    private final Map<String, Integer> retainedTopicCounts = new LinkedHashMap<>();
+    private final Set<String> retainedTopicsView = Collections.unmodifiableSet(retainedTopicCounts.keySet());
 
     /** Tracks whether the drain-table column legend has already been printed for the current workload. */
     private boolean drainLegendPrinted;
@@ -124,7 +131,7 @@ public class DrainBacklogEngine extends BaseEngine {
         // With reuse, each point's build identity decides whether it can drain
         // a previously built backlog. A resumed run picks retained backlogs up
         // from the partial result (and re-checks they are intact before using them).
-        backlogs.clear();
+        clearBacklogs();
         drainLegendPrinted = false;
         boolean reuseTopic = workload.drainBacklogConfig.reuseTopic;
         boolean reuse = workload.drainBacklogConfig.reuseBacklog || reuseTopic;
@@ -191,9 +198,9 @@ public class DrainBacklogEngine extends BaseEngine {
                 // Keep only backlogs still needed by later test points.
                 if (reuse) {
                     Set<String> keepIds = BacklogReuse.retainedIdentitiesAfter(identities, i, preBuild);
-                    backlogs.keySet().retainAll(keepIds);
+                    retainBacklogs(keepIds);
                 } else {
-                    backlogs.clear();
+                    clearBacklogs();
                 }
                 Set<String> retain = allRetainedTopics();
                 if (preBuild) {
@@ -243,15 +250,16 @@ public class DrainBacklogEngine extends BaseEngine {
     private void loadCheckpointedBacklogs(DrainBacklogResult result, List<String> identities,
                                           int startTestPoint, boolean preBuild) {
         if (result.preBuiltBacklogs != null) {
-            backlogs.putAll(result.preBuiltBacklogs);
+            result.preBuiltBacklogs.forEach(this::putBacklog);
         }
-        if (result.reusableBacklog != null && result.reusableBacklog.identity != null) {
-            backlogs.putIfAbsent(result.reusableBacklog.identity, result.reusableBacklog);
+        if (result.reusableBacklog != null && result.reusableBacklog.identity != null
+                && !backlogs.containsKey(result.reusableBacklog.identity)) {
+            putBacklog(result.reusableBacklog.identity, result.reusableBacklog);
         }
         if (preBuild && !backlogs.isEmpty()) {
             Set<String> needed = new HashSet<>(identities.subList(
                     Math.min(startTestPoint, identities.size()), identities.size()));
-            backlogs.keySet().retainAll(needed);
+            retainBacklogs(needed);
         }
     }
 
@@ -272,6 +280,14 @@ public class DrainBacklogEngine extends BaseEngine {
         int builtCount = 0;
         int reusedCount = 0;
 
+        // Cache the cluster's topic list once per bootstrap cluster across the pre-build
+        // loop and run leftover cleanup at most once before the first build, avoiding
+        // O(B^2 * T) repeated listTopicNames() RPCs as backlogs accumulate.
+        String cachedBootstrap = null;
+        Set<String> clusterTopics = null;
+        boolean leftoversCleaned = false;
+        List<String> pendingTransientTopics = new ArrayList<>();
+
         for (int k = 0; k < plan.size(); k++) {
             throwOnStopRequested(stopRequested);
             BacklogReuse.PreBuildEntry entry = plan.get(k);
@@ -282,23 +298,57 @@ public class DrainBacklogEngine extends BaseEngine {
                     k + 1, plan.size(), entry.firstTestPoint() + 1, point.label()));
 
             connect(point);
-            if (reusableBacklogFor(identity) != null) {
+            String bootstrap = point.kafkaConfig() != null
+                    ? point.kafkaConfig().commonProperties().getProperty("bootstrap.servers")
+                    : null;
+            if (k > 0 && !Objects.equals(bootstrap, cachedBootstrap)) {
+                clusterTopics = null;
+                leftoversCleaned = false;
+                pendingTransientTopics.clear();
+            }
+            cachedBootstrap = bootstrap;
+
+            boolean hasCandidate = backlogs.containsKey(identity);
+            List<String> keptTopics = workload.drainBacklogConfig.reuseTopic
+                    ? TopicReuse.topicNames(point, cluster.persistentTopicPrefix(), identity) : null;
+            if ((hasCandidate || keptTopics != null) && clusterTopics == null) {
+                clusterTopics = new HashSet<>(cluster.listTopicNames());
+            }
+            if (hasCandidate && reusableBacklogFor(identity, clusterTopics) != null) {
                 log.info("    Existing backlog intact — skipping build");
                 reusedCount++;
                 continue;
             }
-            backlogs.remove(identity);
+            removeBacklog(identity);
 
-            List<String> keptTopics = workload.drainBacklogConfig.reuseTopic
-                    ? TopicReuse.topicNames(point, cluster.persistentTopicPrefix(), identity) : null;
             if (keptTopics != null
-                    && adoptKeptBacklog(point, entry.firstTestPoint(), identity, keptTopics, false, true)) {
+                    && adoptKeptBacklog(point, entry.firstTestPoint(), identity, keptTopics, false, true, clusterTopics)) {
                 reusedCount++;
                 continue;
             }
 
-            buildAndStoreBacklog(point, entry.firstTestPoint(), identity, keptTopics, false, true,
-                    point.label() + " (pre-build " + (k + 1) + "/" + plan.size() + ")");
+            if (!pendingTransientTopics.isEmpty()) {
+                cluster.deleteTopics(pendingTransientTopics);
+                if (clusterTopics != null) {
+                    clusterTopics.removeAll(pendingTransientTopics);
+                }
+                pendingTransientTopics.clear();
+            }
+            PreparedTopics prepared = buildAndStoreBacklog(point, entry.firstTestPoint(), identity, keptTopics,
+                    false, true, point.label() + " (pre-build " + (k + 1) + "/" + plan.size() + ")",
+                    !leftoversCleaned);
+            leftoversCleaned = true;
+            if (clusterTopics != null) {
+                clusterTopics.addAll(prepared.allTopics());
+            }
+            if (prepared.allTopics().size() > prepared.backlogTopics().size()) {
+                Set<String> backlogSet = new HashSet<>(prepared.backlogTopics());
+                for (String t : prepared.allTopics()) {
+                    if (!backlogSet.contains(t)) {
+                        pendingTransientTopics.add(t);
+                    }
+                }
+            }
             builtCount++;
         }
 
@@ -318,14 +368,53 @@ public class DrainBacklogEngine extends BaseEngine {
         sleep(millis);
     }
 
-    /** Union of topics across all currently retained backlogs, so cleanup never deletes them. */
+    /** Unmodifiable O(1) view of topics across all currently retained backlogs, so cleanup never deletes them. */
     private Set<String> allRetainedTopics() {
-        if (backlogs.isEmpty()) return Set.of();
-        Set<String> topics = new LinkedHashSet<>();
-        for (ReusableBacklog b : backlogs.values()) {
-            topics.addAll(b.topics);
+        return retainedTopicsView;
+    }
+
+    private void putBacklog(String identity, ReusableBacklog backlog) {
+        ReusableBacklog previous = backlogs.put(identity, backlog);
+        if (previous != null) {
+            decrementRetainedTopics(previous);
         }
-        return topics;
+        incrementRetainedTopics(backlog);
+    }
+
+    private void removeBacklog(String identity) {
+        ReusableBacklog removed = backlogs.remove(identity);
+        if (removed != null) {
+            decrementRetainedTopics(removed);
+        }
+    }
+
+    private void retainBacklogs(Set<String> keepIds) {
+        for (Iterator<Map.Entry<String, ReusableBacklog>> it = backlogs.entrySet().iterator(); it.hasNext(); ) {
+            Map.Entry<String, ReusableBacklog> entry = it.next();
+            if (!keepIds.contains(entry.getKey())) {
+                decrementRetainedTopics(entry.getValue());
+                it.remove();
+            }
+        }
+    }
+
+    private void clearBacklogs() {
+        backlogs.clear();
+        retainedTopicCounts.clear();
+    }
+
+    private void incrementRetainedTopics(ReusableBacklog backlog) {
+        if (backlog.topics == null) return;
+        for (String topic : backlog.topics) {
+            retainedTopicCounts.merge(topic, 1, Integer::sum);
+        }
+    }
+
+    private void decrementRetainedTopics(ReusableBacklog backlog) {
+        if (backlog.topics == null) return;
+        for (String topic : backlog.topics) {
+            retainedTopicCounts.computeIfPresent(topic, (k, count) -> count > 1 ? count - 1 : null);
+        }
     }
 
     /**
@@ -767,24 +856,26 @@ public class DrainBacklogEngine extends BaseEngine {
         connect(point);
         if (reusableBacklogFor(identity) != null) return;
         if (workload.drainBacklogConfig.preBuildBacklogs) {
-            backlogs.remove(identity);
+            removeBacklog(identity);
         } else {
-            backlogs.clear();
+            clearBacklogs();
         }
         List<String> keptTopics = workload.drainBacklogConfig.reuseTopic
                 ? TopicReuse.topicNames(point, cluster.persistentTopicPrefix(), identity) : null;
-        if (keptTopics != null && adoptKeptBacklog(point, index, identity, keptTopics, forWarmUp, false)) return;
+        if (keptTopics != null && adoptKeptBacklog(point, index, identity, keptTopics, forWarmUp, false, null)) return;
         CoordinatorLog.logSubPhase(log, "Building reusable backlog ("
                 + (forWarmUp ? "for warm-up of test point " : "before test point ") + (index + 1) + ")");
         buildAndStoreBacklog(point, index, identity, keptTopics, forWarmUp, false,
-                point.label() + (forWarmUp ? " (warm-up backlog build)" : " (backlog build)"));
+                point.label() + (forWarmUp ? " (warm-up backlog build)" : " (backlog build)"), true);
     }
 
     /** Builds one reusable backlog, stops its producers, waits for end offsets to settle, and stores it. */
-    private void buildAndStoreBacklog(TestPoint point, int index, String identity, List<String> keptTopics,
-                                      boolean forWarmUp, boolean preBuilt, String topologyLabel) throws Exception {
+    private PreparedTopics buildAndStoreBacklog(TestPoint point, int index, String identity, List<String> keptTopics,
+                                                boolean forWarmUp, boolean preBuilt, String topologyLabel,
+                                                boolean runCleanup) throws Exception {
         // Its own entry in the planned topologies, apart from the test point's.
-        PreparedTopics prepared = prepareTopics(point, null, keptTopics, allRetainedTopics(), identity, topologyLabel);
+        PreparedTopics prepared = prepareTopics(point, null, keptTopics, allRetainedTopics(),
+                identity, topologyLabel, runCleanup);
         DrainBacklogConfig dbc = point.drainBacklogConfig();
         var build = new DrainBacklogResult.DrainData();
         buildBacklog(point, dbc, dbc.buildRate > 0 ? dbc.buildRate : point.producerRate(),
@@ -792,7 +883,8 @@ public class DrainBacklogEngine extends BaseEngine {
         ReusableBacklog recorded = finishBuildAndRecordBacklog(identity, index, point.label(),
                 prepared.backlogTopics(), point.kafkaConfig().transactionsEnabled(), forWarmUp, build.buildDurationMs);
         recorded.preBuilt = preBuilt;
-        backlogs.put(identity, recorded);
+        putBacklog(identity, recorded);
+        return prepared;
     }
 
     /**
@@ -800,10 +892,13 @@ public class DrainBacklogEngine extends BaseEngine {
      * a complete one is on the cluster, and returns whether it did. Deletes
      * topics that cannot be drained as-is (e.g. an interrupted build), so the
      * caller builds the backlog afresh.
+     *
+     * @param cachedExistingTopics optional pre-fetched cluster topic set (updated in place
+     *                             if unusable topics are deleted), or null to query the cluster
      */
     private boolean adoptKeptBacklog(TestPoint point, int index, String identity, List<String> topics,
-                                     boolean forWarmUp, boolean preBuilt) {
-        Set<String> existing = cluster.listTopicNames();
+                                     boolean forWarmUp, boolean preBuilt, Set<String> cachedExistingTopics) {
+        Set<String> existing = cachedExistingTopics != null ? cachedExistingTopics : cluster.listTopicNames();
         List<String> present = topics.stream().filter(existing::contains).toList();
         boolean allPresent = present.size() == topics.size();
         TopicReuse.Assessment assessment = TopicReuse.assess(topics, point.partitionsPerTopic(),
@@ -820,6 +915,9 @@ public class DrainBacklogEngine extends BaseEngine {
                 log.warn("    Cannot drain kept backlog in {} ({}) — deleting and rebuilding",
                         CoordinatorLog.compactTopics(topics), unusable.reason());
                 cluster.deleteTopics(present);
+                if (cachedExistingTopics != null) {
+                    cachedExistingTopics.removeAll(present);
+                }
                 return false;
             }
             case TopicReuse.Usable usable -> {
@@ -828,7 +926,7 @@ public class DrainBacklogEngine extends BaseEngine {
                 adopted.builtForWarmUp = forWarmUp;
                 adopted.preBuilt = preBuilt;
                 adopted.adopted = true;
-                backlogs.put(identity, adopted);
+                putBacklog(identity, adopted);
                 log.info("    Found complete kept backlog in {}: {} records — skipping build",
                         CoordinatorLog.compactTopics(topics), CoordinatorLog.formatCount(usable.records()));
                 return true;
@@ -934,8 +1032,16 @@ public class DrainBacklogEngine extends BaseEngine {
      */
     private PreparedTopics prepareTopics(TestPoint point, ReusableBacklog reused, List<String> keptTopics,
                                          Set<String> keepOnCluster, String identity, String label) throws Exception {
+        return prepareTopics(point, reused, keptTopics, keepOnCluster, identity, label, true);
+    }
+
+    private PreparedTopics prepareTopics(TestPoint point, ReusableBacklog reused, List<String> keptTopics,
+                                         Set<String> keepOnCluster, String identity, String label,
+                                         boolean runCleanup) throws Exception {
         Set<String> existingInputTopics = reused != null ? Set.copyOf(reused.topics) : Set.of();
-        cleanupLeftovers(keepOnCluster);
+        if (runCleanup) {
+            cleanupLeftovers(keepOnCluster);
+        }
         cancelLeftoverFlinkJobs(point);
 
         throwOnStopRequested(stopRequested);
@@ -972,6 +1078,10 @@ public class DrainBacklogEngine extends BaseEngine {
      * Otherwise null, logging why.
      */
     private ReusableBacklog reusableBacklogFor(String identity) {
+        return reusableBacklogFor(identity, null);
+    }
+
+    private ReusableBacklog reusableBacklogFor(String identity, Set<String> cachedExistingTopics) {
         ReusableBacklog candidate = backlogs.get(identity);
         if (candidate == null) {
             if (!workload.drainBacklogConfig.preBuildBacklogs && !backlogs.isEmpty()) {
@@ -980,7 +1090,7 @@ public class DrainBacklogEngine extends BaseEngine {
             }
             return null;
         }
-        Set<String> existingTopics = cluster.listTopicNames();
+        Set<String> existingTopics = cachedExistingTopics != null ? cachedExistingTopics : cluster.listTopicNames();
         BacklogReuse.Integrity integrity = existingTopics.containsAll(candidate.topics)
                 ? BacklogReuse.checkIntact(candidate, existingTopics,
                         cluster.startOffsets(candidate.topics), cluster.endOffsets(candidate.topics))

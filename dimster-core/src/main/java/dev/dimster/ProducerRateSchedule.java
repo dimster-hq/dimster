@@ -102,14 +102,185 @@ public class ProducerRateSchedule {
         }
     }
 
+    /**
+     * Precompiled, immutable evaluator for a validated {@link ProducerRateSchedule}.
+     *
+     * <p>Built once via {@link #compile()} so hot send loops ({@code ScheduledRateLimiter})
+     * can evaluate rates and zero-rate wait times in {@code O(log S)} using flat
+     * primitive arrays with zero allocations and no repeated validation.
+     */
+    public static final class Compiled {
+        private final Type type;
+        private final double minRate;
+        private final double maxRate;
+        private final double periodSeconds;
+        private final double cycleSeconds;
+        private final double[] segEndSeconds;
+        private final double[] segDurationSeconds;
+        private final double[] segFromRate;
+        private final double[] segToRate;
+        private final boolean[] segIsHold;
+        private final boolean[] segIsSmooth;
+        // Precomputed seconds from the start of each segment until rate > 0.
+        private final double[] waitFromSegStart;
+
+        private Compiled(double minRate, double maxRate, double periodSeconds) {
+            this.type = Type.OSCILLATING;
+            this.minRate = minRate;
+            this.maxRate = maxRate;
+            this.periodSeconds = periodSeconds;
+            this.cycleSeconds = periodSeconds;
+            this.segEndSeconds = null;
+            this.segDurationSeconds = null;
+            this.segFromRate = null;
+            this.segToRate = null;
+            this.segIsHold = null;
+            this.segIsSmooth = null;
+            this.waitFromSegStart = null;
+        }
+
+        private Compiled(List<Segment> segments) {
+            int n = segments.size();
+            this.type = Type.REPEATING;
+            this.minRate = 0.0;
+            this.maxRate = 0.0;
+            this.periodSeconds = 0.0;
+            this.segEndSeconds = new double[n];
+            this.segDurationSeconds = new double[n];
+            this.segFromRate = new double[n];
+            this.segToRate = new double[n];
+            this.segIsHold = new boolean[n];
+            this.segIsSmooth = new boolean[n];
+            this.waitFromSegStart = new double[n];
+
+            double cumulative = 0.0;
+            int positiveAnchor = -1;
+            for (int i = 0; i < n; i++) {
+                Segment s = segments.get(i);
+                segDurationSeconds[i] = s.durationSeconds;
+                cumulative += s.durationSeconds;
+                segEndSeconds[i] = cumulative;
+                if (s.rate != null) {
+                    segIsHold[i] = true;
+                    segFromRate[i] = s.rate;
+                    segToRate[i] = s.rate;
+                    segIsSmooth[i] = false;
+                } else {
+                    segIsHold[i] = false;
+                    segFromRate[i] = s.fromRate;
+                    segToRate[i] = s.toRate;
+                    segIsSmooth[i] = s.interpolation == Interpolation.SMOOTH;
+                }
+                if (positiveAnchor < 0 && (segFromRate[i] > 0.0 || (!segIsHold[i] && segToRate[i] > 0.0))) {
+                    positiveAnchor = i;
+                }
+            }
+            this.cycleSeconds = cumulative;
+
+            // Backward cyclic pass from a positive-rate segment fills waitFromSegStart in O(S).
+            double running = 0.0;
+            for (int step = 0; step < n; step++) {
+                int j = (positiveAnchor - step + n) % n;
+                if (segFromRate[j] > 0.0) {
+                    // Hold with rate > 0 or ramp starting positive: positive right at segment start.
+                    running = 0.0;
+                } else if (!segIsHold[j] && segToRate[j] > 0.0) {
+                    // Ramp from 0 to positive: positive just after segment start.
+                    running = 0.001;
+                } else {
+                    // Zero-rate segment: must wait out its duration to reach segment (j + 1) % n.
+                    running += segDurationSeconds[j];
+                }
+                waitFromSegStart[j] = running;
+            }
+        }
+
+        /** Evaluate the schedule rate at {@code elapsedSeconds} without allocating. */
+        public double rateAtSeconds(double elapsedSeconds) {
+            double seconds = Math.max(0.0, elapsedSeconds);
+            if (type == Type.OSCILLATING) {
+                double phase = (seconds % periodSeconds) / periodSeconds;
+                double wave = (1.0 - Math.cos(2.0 * Math.PI * phase)) / 2.0;
+                return minRate + (maxRate - minRate) * wave;
+            }
+            double position = seconds % cycleSeconds;
+            int idx = findSegment(position);
+            return segmentRateAt(idx, position);
+        }
+
+        /**
+         * Return nanoseconds until the next positive-rate point from {@code elapsedSeconds},
+         * or {@code 0} if the rate is already positive.
+         */
+        public long nanosUntilNextPositiveRate(double elapsedSeconds) {
+            double seconds = Math.max(0.0, elapsedSeconds);
+            if (rateAtSeconds(seconds) > 0.0) {
+                return 0L;
+            }
+            if (type == Type.OSCILLATING) {
+                return 1_000_000L;
+            }
+            double position = seconds % cycleSeconds;
+            int idx = findSegment(position);
+            double segStart = idx == 0 ? 0.0 : segEndSeconds[idx - 1];
+            double offsetInSeg = Math.max(0.0, position - segStart);
+            double waitSeconds;
+            if (!segIsHold[idx] && segToRate[idx] > 0.0 && offsetInSeg < segDurationSeconds[idx]) {
+                // Sitting at the 0-rate start of a ramp-up segment; positive just inside it.
+                waitSeconds = 0.001;
+            } else {
+                double remaining = Math.max(0.0, segDurationSeconds[idx] - offsetInSeg);
+                int next = (idx + 1) % segEndSeconds.length;
+                waitSeconds = remaining + waitFromSegStart[next];
+            }
+            return Math.max(1L, Math.round(waitSeconds * 1_000_000_000.0));
+        }
+
+        /** First segment index {@code i} with {@code position <= segEndSeconds[i]} (matches {@code <=} scan). */
+        private int findSegment(double position) {
+            int lo = 0;
+            int hi = segEndSeconds.length - 1;
+            while (lo < hi) {
+                int mid = (lo + hi) >>> 1;
+                if (position <= segEndSeconds[mid]) {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            return lo;
+        }
+
+        private double segmentRateAt(int idx, double position) {
+            if (segIsHold[idx]) {
+                return segFromRate[idx];
+            }
+            double segStart = idx == 0 ? 0.0 : segEndSeconds[idx - 1];
+            double rawProgress = (position - segStart) / segDurationSeconds[idx];
+            double progress = Math.max(0.0, Math.min(1.0, rawProgress));
+            if (segIsSmooth[idx]) {
+                progress = progress * progress * (3.0 - 2.0 * progress);
+            }
+            return segFromRate[idx] + (segToRate[idx] - segFromRate[idx]) * progress;
+        }
+    }
+
+    /**
+     * Validate and compile this schedule into an immutable, allocation-free evaluator
+     * suitable for per-message hot loops.
+     */
+    public Compiled compile() {
+        validate();
+        return switch (type) {
+            case OSCILLATING -> new Compiled(minRate, maxRate, periodSeconds);
+            case REPEATING -> new Compiled(segments);
+        };
+    }
+
     /** Return the rate that should apply at the given elapsed schedule time. */
     public double rateAt(Duration elapsed) {
-        validate();
         double seconds = Math.max(0.0, elapsed.toNanos() / 1_000_000_000.0);
-        return switch (type) {
-            case OSCILLATING -> oscillatingRate(seconds);
-            case REPEATING -> repeatingRate(seconds);
-        };
+        return compile().rateAtSeconds(seconds);
     }
 
     /**
@@ -205,29 +376,6 @@ public class ProducerRateSchedule {
         }
     }
 
-    private double oscillatingRate(double elapsedSeconds) {
-        double phase = (elapsedSeconds % periodSeconds) / periodSeconds;
-        double wave = (1.0 - Math.cos(2.0 * Math.PI * phase)) / 2.0;
-        return minRate + (maxRate - minRate) * wave;
-    }
-
-    private double repeatingRate(double elapsedSeconds) {
-        double cycleSeconds = 0.0;
-        for (Segment segment : segments) {
-            cycleSeconds += segment.durationSeconds;
-        }
-
-        double position = elapsedSeconds % cycleSeconds;
-
-        for (Segment segment : segments) {
-            if (position <= segment.durationSeconds) {
-                return segmentRateAt(segment, position / segment.durationSeconds);
-            }
-            position -= segment.durationSeconds;
-        }
-        return segmentEndRate(segments.getLast());
-    }
-
     private static double segmentRateAt(Segment segment, double rawProgress) {
         if (segment.rate != null) {
             return segment.rate;
@@ -239,54 +387,15 @@ public class ProducerRateSchedule {
         return segment.fromRate + (segment.toRate - segment.fromRate) * progress;
     }
 
-    private static double segmentEndRate(Segment segment) {
-        return segment.rate != null ? segment.rate : segment.toRate;
-    }
-
     /**
      * Return how long a zero-rate schedule position should wait before the
      * next positive-rate point. Zero is allowed as a deliberate pause, but the
      * producer loop still needs a concrete next send time.
      */
     public Duration durationUntilNextPositiveRate(Duration elapsed) {
-        validate();
-        if (rateAt(elapsed) > 0.0) {
-            return Duration.ZERO;
-        }
-        if (type == Type.OSCILLATING) {
-            return Duration.ofMillis(1);
-        }
-
-        double cycleSeconds = 0.0;
-        for (Segment segment : segments) {
-            cycleSeconds += segment.durationSeconds;
-        }
-
-        double position = Math.max(0.0, elapsed.toNanos() / 1_000_000_000.0) % cycleSeconds;
-        double waitSeconds = 0.0;
-        for (int checked = 0; checked < segments.size() * 2; checked++) {
-            for (Segment segment : segments) {
-                if (position > segment.durationSeconds) {
-                    position -= segment.durationSeconds;
-                    continue;
-                }
-                double remaining = segment.durationSeconds - position;
-                if (segment.rate != null) {
-                    if (segment.rate > 0.0) {
-                        return secondsToDuration(waitSeconds);
-                    }
-                } else if (segment.toRate > 0.0 && position < segment.durationSeconds) {
-                    return secondsToDuration(waitSeconds + 0.001);
-                }
-                waitSeconds += remaining;
-                position = 0.0;
-            }
-        }
-        return secondsToDuration(waitSeconds);
-    }
-
-    private static Duration secondsToDuration(double seconds) {
-        return Duration.ofNanos(Math.max(1L, Math.round(seconds * 1_000_000_000.0)));
+        double seconds = Math.max(0.0, elapsed.toNanos() / 1_000_000_000.0);
+        long nanos = compile().nanosUntilNextPositiveRate(seconds);
+        return nanos == 0L ? Duration.ZERO : Duration.ofNanos(nanos);
     }
 
     private static void requirePositive(String field, double value) {

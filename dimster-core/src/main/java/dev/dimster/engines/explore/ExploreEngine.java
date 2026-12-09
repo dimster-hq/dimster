@@ -1004,23 +1004,21 @@ public class ExploreEngine extends BaseEngine {
                 caughtUp = true;
                 break;
             } else if (received == lastRecv) {
-                // Check broker-reported lag — if 0, remaining backlog is phantom
-                // messages that will never arrive (e.g. lost in-flight acks)
-                long totalLag = 0;
-                for (String group : groupNames) {
-                    Map<TopicPartition, Long> lagByPartition = isShareGroup
-                            ? cluster.getShareGroupLag(group)
-                            : cluster.getConsumerGroupLag(group);
-                    totalLag += lagByPartition.values().stream().mapToLong(Long::longValue).sum();
+                // Check broker-reported lag in one batched query — if 0, remaining backlog
+                // is phantom messages that will never arrive (e.g. lost in-flight acks).
+                try {
+                    long totalLag = cluster.totalGroupLag(groupNames, isShareGroup);
+                    if (totalLag == 0) {
+                        log.info("    Stabilize: Broker lag is 0 but local counters show backlog (sent={}, received={}). "
+                                + "Either lost messages or bad Dimster counters  — breaking out early.", sent, received);
+                        caughtUp = true;
+                        break;
+                    }
+                    log.info("    Stabilize: Messages sent total: {}, messages received total: {}, broker lag: {}",
+                            sent, received, totalLag);
+                } catch (Exception e) {
+                    log.warn("    Stabilize: Failed to query broker lag: {}", e.getMessage());
                 }
-                if (totalLag == 0) {
-                    log.info("    Stabilize: Broker lag is 0 but local counters show backlog (sent={}, received={}). "
-                            + "Either lost messages or bad Dimster counters  — breaking out early.", sent, received);
-                    caughtUp = true;
-                    break;
-                }
-                log.info("    Stabilize: Messages sent total: {}, messages received total: {}, broker lag: {}",
-                        sent, received, totalLag);
             } else {
                 log.info("    Stabilize: Messages sent total: {}, messages received total: {}",
                         sent, received);

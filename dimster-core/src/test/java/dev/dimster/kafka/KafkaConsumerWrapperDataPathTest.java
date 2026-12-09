@@ -248,6 +248,146 @@ public class KafkaConsumerWrapperDataPathTest {
     }
 
     @Test
+    public void continuousModeCommitsOnlyDirtyPartitionsRespectsLingerAndHandlesHoles() throws Exception {
+        ScriptedRawConsumer raw = new ScriptedRawConsumer();
+        StatsCollector stats = new StatsCollector();
+        long publishMs = System.currentTimeMillis() - 50;
+
+        // Seed 200 idle partitions plus 1 active partition in the initial poll.
+        Map<TopicPartition, List<ConsumerRecord<String, Object>>> initial = new LinkedHashMap<>();
+        for (int p = 0; p < 200; p++) {
+            TopicPartition idle = new TopicPartition("wide-topic", p);
+            initial.put(idle, List.of(record("wide-topic", p, 0, publishMs,
+                    slicedPayload(MessageType.NORMAL, 16), new RecordHeaders())));
+        }
+        TopicPartition active = new TopicPartition("wide-topic", 200);
+        initial.put(active, List.of(record("wide-topic", 200, 0, publishMs,
+                slicedPayload(MessageType.NORMAL, 16), new RecordHeaders())));
+        raw.enqueue(new ConsumerRecords<>(initial));
+
+        Properties props = new Properties();
+        props.setProperty("dimster.poll.timeout.ms", "5");
+        props.setProperty("dimster.commit.mode", "CommitAsync");
+        // Long linger: first commit happens immediately (lastCommitTs == 0),
+        // subsequent commits wait until close() force-commits.
+        props.setProperty("dimster.commit.linger.ms", "60000");
+
+        try (KafkaConsumerWrapper wrapper = new KafkaConsumerWrapper(
+                raw, props, stats, "wide-topic", "c-dirty",
+                0, 0, 1, List.of(active), false, null, DatasetFormat.RAW,
+                ConsumerProcMode.CONTINUOUS, 1000, false)) {
+            waitUntil(() -> stats.counters().messagesReceived() == 201 && raw.asyncCommits.size() == 1, 5_000);
+            assertEquals(201, wrapper.trackedPartitionCount());
+
+            // Send two more records ONLY on the active partition while inside the 60s linger window.
+            raw.enqueue(new ConsumerRecords<>(Map.of(active, List.of(
+                    record("wide-topic", 200, 1, publishMs, slicedPayload(MessageType.NORMAL, 16), new RecordHeaders()),
+                    record("wide-topic", 200, 2, publishMs, slicedPayload(MessageType.NORMAL, 16), new RecordHeaders())))));
+            waitUntil(() -> stats.counters().messagesReceived() == 203, 5_000);
+            // Still inside linger window -> no second commit yet.
+            assertEquals(1, raw.asyncCommits.size());
+        }
+
+        // Shutdown force-commits ONLY the dirty active partition (not the 200 idle partitions).
+        assertEquals(2, raw.asyncCommits.size());
+        Map<TopicPartition, OffsetAndMetadata> finalCommit = raw.asyncCommits.get(1);
+        assertEquals(1, finalCommit.size());
+        assertEquals(3L, finalCommit.get(active).offset());
+    }
+
+    @Test
+    public void continuousModeBackpressureDrainsPeerExpiredRecordsAndHandlesOutOfOrderHoles() throws Exception {
+        ScriptedRawConsumer raw = new ScriptedRawConsumer();
+        StatsCollector stats = new StatsCollector();
+        TopicPartition tp = new TopicPartition("bp-topic", 0);
+        long publishMs = System.currentTimeMillis() - 50;
+
+        // 10 records with 20ms processing and full parallelism (-1), soft cap = 5.
+        // All 10 enter DelayQueue together (crossing cap), expire together, and drain in batch.
+        // Include a PROBE at offset 1 (0ms) after NORMAL at offset 0 (20ms): offset 1 completes
+        // first while offset 0 is still an unresolved hole, so offset 1 must NOT commit early;
+        // once offset 0 completes, the commit must advance directly past both.
+        List<ConsumerRecord<String, Object>> batch = new ArrayList<>();
+        batch.add(record("bp-topic", 0, 0, publishMs, slicedPayload(MessageType.NORMAL, 16), new RecordHeaders()));
+        batch.add(record("bp-topic", 0, 1, publishMs, slicedPayload(MessageType.PROBE, 16), new RecordHeaders()));
+        for (int off = 2; off < 10; off++) {
+            batch.add(record("bp-topic", 0, off, publishMs, slicedPayload(MessageType.NORMAL, 16), new RecordHeaders()));
+        }
+        raw.enqueue(new ConsumerRecords<>(Map.of(tp, batch)));
+
+        try (KafkaConsumerWrapper ignored = new KafkaConsumerWrapper(
+                raw, fastProps(), stats, "bp-topic", "c-bp",
+                20, 20, -1, List.of(tp), false, null, DatasetFormat.RAW,
+                ConsumerProcMode.CONTINUOUS, 5, false)) {
+            waitUntil(() -> stats.counters().messagesReceived() == 9
+                    && stats.getProbesReceived() == 1
+                    && !raw.asyncCommits.isEmpty()
+                    && raw.asyncCommits.get(raw.asyncCommits.size() - 1).get(tp).offset() == 10L, 5_000);
+        }
+
+        // Verify no premature commit past the offset-0 hole and batching kept commits well below 10.
+        for (Map<TopicPartition, OffsetAndMetadata> commit : raw.asyncCommits) {
+            long committed = commit.get(tp).offset();
+            assertTrue("commit must advance from resolved offset 0 onwards, got " + committed, committed >= 1L);
+        }
+        assertTrue("backpressured peer completions should batch commits, got " + raw.asyncCommits.size(),
+                raw.asyncCommits.size() <= 4);
+    }
+
+    @Test
+    public void continuousModeRevocationFlushesAndPrunesTrackersWithoutResurrection() throws Exception {
+        ScriptedRawConsumer raw = new ScriptedRawConsumer();
+        StatsCollector stats = new StatsCollector();
+        long publishMs = System.currentTimeMillis() - 50;
+
+        // 10 partitions: p0..p4 complete immediately (PROBE, 0ms), p5..p9 stay delayed (30ms NORMAL).
+        Map<TopicPartition, List<ConsumerRecord<String, Object>>> batch = new LinkedHashMap<>();
+        List<TopicPartition> toRevoke = new ArrayList<>();
+        for (int p = 0; p < 10; p++) {
+            TopicPartition tp = new TopicPartition("rev-topic", p);
+            byte type = (p < 5) ? MessageType.PROBE : MessageType.NORMAL;
+            batch.put(tp, List.of(record("rev-topic", p, 0, publishMs,
+                    slicedPayload(type, 16), new RecordHeaders())));
+            if (p != 0 && p != 5) {
+                toRevoke.add(tp); // revoke 4 completed + 4 in-flight partitions, keep p0 and p5
+            }
+        }
+        raw.enqueue(new ConsumerRecords<>(batch));
+
+        Properties props = new Properties();
+        props.setProperty("dimster.poll.timeout.ms", "5");
+        props.setProperty("dimster.commit.mode", "CommitAsync");
+        props.setProperty("dimster.commit.linger.ms", "60000");
+
+        try (KafkaConsumerWrapper wrapper = new KafkaConsumerWrapper(
+                raw, props, stats, "rev-topic", "c-rev",
+                30, 30, -1, null, false, null, DatasetFormat.RAW,
+                ConsumerProcMode.CONTINUOUS, 100, false)) {
+            assertTrue(raw.awaitDrained(5, TimeUnit.SECONDS));
+            waitUntil(() -> wrapper.trackedPartitionCount() == 10, 5_000);
+
+            // Revoke 8 partitions while p6..p9 still have delayed records in the simulator queue.
+            wrapper.onPartitionsRevoked(toRevoke);
+            assertEquals("revoked partitions should be pruned immediately", 2, wrapper.trackedPartitionCount());
+
+            // Wait for the delayed records (including from revoked p6..p9) to finish expiring.
+            waitUntil(() -> stats.counters().messagesReceived() == 5, 5_000);
+            // Delayed records from revoked partitions must NOT resurrect pruned trackers.
+            assertEquals("revoked trackers must not be resurrected by late completions",
+                    2, wrapper.trackedPartitionCount());
+        }
+
+        // Final commit on close may only touch retained partition p5 (never revoked p6..p9).
+        Map<TopicPartition, OffsetAndMetadata> lastCommit = raw.asyncCommits.get(raw.asyncCommits.size() - 1);
+        for (TopicPartition revoked : toRevoke) {
+            if (revoked.partition() >= 5) {
+                assertFalse("revoked in-flight partition must not be committed: " + revoked,
+                        lastCommit.containsKey(revoked));
+            }
+        }
+    }
+
+    @Test
     public void correctnessTrackerWorksWithZeroCopyByteBuffersAndDatasetRowsAcrossAllFormats() {
         for (DatasetFormat format : List.of(DatasetFormat.RAW, DatasetFormat.AVRO, DatasetFormat.JSON)) {
             StatsCollector stats = new StatsCollector();

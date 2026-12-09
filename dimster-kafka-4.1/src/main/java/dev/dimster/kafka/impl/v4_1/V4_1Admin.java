@@ -7,6 +7,7 @@ import dev.dimster.spi.kafka.ShareGroupInfo;
 import dev.dimster.spi.kafka.ShareGroupMember;
 import dev.dimster.spi.kafka.ShareGroupOffsetInfo;
 import org.apache.kafka.clients.admin.AdminClient;
+import org.apache.kafka.clients.admin.ListConsumerGroupOffsetsSpec;
 import org.apache.kafka.clients.admin.ListGroupsOptions;
 import org.apache.kafka.clients.admin.ListOffsetsResult;
 import org.apache.kafka.clients.admin.ListShareGroupOffsetsSpec;
@@ -25,6 +26,7 @@ import org.apache.kafka.common.errors.ElectionNotNeededException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -90,6 +92,20 @@ public class V4_1Admin implements RawAdmin {
     public Map<TopicPartition, OffsetAndMetadata> committedOffsets(String groupId) {
         return unwrap(() -> admin.listConsumerGroupOffsets(groupId)
                 .partitionsToOffsetAndMetadata()
+                .get(ADMIN_OP_TIMEOUT_SECONDS, TimeUnit.SECONDS));
+    }
+
+    @Override
+    public Map<String, Map<TopicPartition, OffsetAndMetadata>> committedOffsets(Collection<String> groupIds) {
+        if (groupIds.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, ListConsumerGroupOffsetsSpec> specs = new LinkedHashMap<>(groupIds.size());
+        for (String groupId : groupIds) {
+            specs.putIfAbsent(groupId, new ListConsumerGroupOffsetsSpec());
+        }
+        return unwrap(() -> admin.listConsumerGroupOffsets(specs)
+                .all()
                 .get(ADMIN_OP_TIMEOUT_SECONDS, TimeUnit.SECONDS));
     }
 
@@ -184,33 +200,49 @@ public class V4_1Admin implements RawAdmin {
 
     @Override
     public Map<TopicPartition, Long> shareGroupLag(String groupId) {
-        // 4.1's listShareGroupOffsets returns Map<TopicPartition, OffsetAndMetadata> -
-        // the SPSO (share-partition start offset) per partition, no broker-side lag
-        // field. We approximate lag client-side: lag = endOffset - committedOffset.
-        // Same shape as KafkaCluster.getConsumerGroupLag for classic groups; two
-        // admin RPCs per poll instead of one.
-        var spec = Map.of(groupId, new ListShareGroupOffsetsSpec());
-        var perGroup = unwrap(() -> admin.listShareGroupOffsets(spec)
-                .all()
-                .get(ADMIN_OP_TIMEOUT_SECONDS, TimeUnit.SECONDS));
-        var committed = perGroup.get(groupId);
-        if (committed == null || committed.isEmpty()) {
+        return shareGroupLag(List.of(groupId)).getOrDefault(groupId, Map.of());
+    }
+
+    @Override
+    public Map<String, Map<TopicPartition, Long>> shareGroupLag(Collection<String> groupIds) {
+        if (groupIds.isEmpty()) {
             return Map.of();
         }
-
-        Map<TopicPartition, OffsetSpec> request = new HashMap<>(committed.size());
-        for (TopicPartition tp : committed.keySet()) {
-            request.put(tp, OffsetSpec.latest());
+        // 4.1's listShareGroupOffsets returns Map<TopicPartition, OffsetAndMetadata> -
+        // the SPSO (share-partition start offset) per partition, no broker-side lag
+        // field. Batch all groups into one listShareGroupOffsets call and query
+        // endOffsets once over the deduplicated partition union (two RPCs total).
+        Map<String, ListShareGroupOffsetsSpec> specs = new LinkedHashMap<>(groupIds.size());
+        for (String groupId : groupIds) {
+            specs.putIfAbsent(groupId, new ListShareGroupOffsetsSpec());
         }
-        Map<TopicPartition, ListOffsetsResult.ListOffsetsResultInfo> endOffsets = unwrap(() ->
-                admin.listOffsets(request).all().get(ADMIN_OP_TIMEOUT_SECONDS, TimeUnit.SECONDS));
+        var perGroup = unwrap(() -> admin.listShareGroupOffsets(specs)
+                .all()
+                .get(ADMIN_OP_TIMEOUT_SECONDS, TimeUnit.SECONDS));
 
-        var out = new LinkedHashMap<TopicPartition, Long>(committed.size());
-        for (var e : committed.entrySet()) {
-            TopicPartition tp = e.getKey();
-            long c = e.getValue() != null ? e.getValue().offset() : 0;
-            long endOff = endOffsets.containsKey(tp) ? endOffsets.get(tp).offset() : 0;
-            out.put(tp, Math.max(0, endOff - c));
+        Set<TopicPartition> allPartitions = new HashSet<>();
+        for (var committed : perGroup.values()) {
+            if (committed != null && !committed.isEmpty()) {
+                allPartitions.addAll(committed.keySet());
+            }
+        }
+        Map<TopicPartition, Long> endOffsets = allPartitions.isEmpty() ? Map.of() : endOffsets(allPartitions);
+
+        Map<String, Map<TopicPartition, Long>> out = new LinkedHashMap<>(specs.size());
+        for (String groupId : specs.keySet()) {
+            var committed = perGroup.get(groupId);
+            if (committed == null || committed.isEmpty()) {
+                out.put(groupId, Map.of());
+                continue;
+            }
+            var groupLag = new LinkedHashMap<TopicPartition, Long>(committed.size());
+            for (var e : committed.entrySet()) {
+                TopicPartition tp = e.getKey();
+                long c = e.getValue() != null ? e.getValue().offset() : 0;
+                long endOff = endOffsets.getOrDefault(tp, 0L);
+                groupLag.put(tp, Math.max(0L, endOff - c));
+            }
+            out.put(groupId, groupLag);
         }
         return out;
     }

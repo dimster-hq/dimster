@@ -86,6 +86,39 @@ public class StringValuesTest {
     }
 
     @Test
+    public void staticValueSpaceMatchesEveryKindInstanceWithoutBuildingSamplers() {
+        for (FieldSpec.Kind kind : FieldSpec.Kind.values()) {
+            long staticSpace = StringValues.valueSpace(kind, 8, 16, 5, 15);
+            long instanceSpace = StringValues.of(kind, SEED, 8, 16, 5, 15).valueSpace();
+            assertEquals("static vs instance valueSpace mismatch for " + kind, instanceSpace, staticSpace);
+        }
+    }
+
+    @Test
+    public void compositeKindsShareStaticPartsAcrossSeeds() throws Exception {
+        StringValues fullNameA = StringValues.of(FieldSpec.Kind.FULL_NAME, SEED, 8, 16, 5, 15);
+        StringValues fullNameB = StringValues.of(FieldSpec.Kind.FULL_NAME, SEED + 1, 8, 16, 5, 15);
+        StringValues email = StringValues.of(FieldSpec.Kind.EMAIL, SEED + 2, 8, 16, 5, 15);
+        StringValues url = StringValues.of(FieldSpec.Kind.URL, SEED + 3, 8, 16, 5, 15);
+        StringValues sentence = StringValues.of(FieldSpec.Kind.SENTENCE, SEED + 4, 8, 16, 5, 15);
+        StringValues addrA = StringValues.of(FieldSpec.Kind.STREET_ADDRESS, SEED + 5, 8, 16, 5, 15);
+        StringValues addrB = StringValues.of(FieldSpec.Kind.STREET_ADDRESS, SEED + 6, 8, 16, 5, 15);
+
+        assertSame(readField(fullNameA, "first"), readField(fullNameB, "first"));
+        assertSame(readField(fullNameA, "first"), readField(email, "first"));
+        assertSame(readField(fullNameA, "last"), readField(email, "last"));
+        assertSame(readField(url, "word"), readField(sentence, "word"));
+        assertSame(readField(addrA, "number"), readField(addrB, "number"));
+        assertSame(readField(addrA, "street"), readField(addrB, "street"));
+    }
+
+    private static Object readField(Object target, String name) throws Exception {
+        var f = target.getClass().getDeclaredField(name);
+        f.setAccessible(true);
+        return f.get(target);
+    }
+
+    @Test
     public void uuidFormattingMatchesJdkUuidToStringByteForByte() {
         StringValues uuids = StringValues.of(FieldSpec.Kind.UUID, SEED, 8, 16, 5, 15);
         for (long rank = 0; rank < 1_000; rank++) {

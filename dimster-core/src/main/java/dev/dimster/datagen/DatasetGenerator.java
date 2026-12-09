@@ -106,7 +106,8 @@ public final class DatasetGenerator {
                 System.arraycopy(payloads[rank], 0, record, 1, payloads[rank].length);
                 records[rank] = record;
             }
-            ranks = RankSampler.of(dataset.fields().get(0));
+            // Reuse ValueGenerator's prebuilt RankSampler instead of rebuilding an identical alias table.
+            ranks = values.rankSampler(0);
         }
 
         /**

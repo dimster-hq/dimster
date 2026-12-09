@@ -14,9 +14,11 @@ import java.util.function.LongFunction;
  * encoded: built once per worker when a test point's {@link ResolvedDataset}
  * arrives, then asked for one {@link ValueStream} per producer thread.
  *
- * <p>It owns what is shared by all producer threads: the rank-to-value
- * mappings of STRING and BYTES fields and, for fields with at most
- * {@link #CACHE_MAX_CARDINALITY} values, a cache of the values so that
+ * <p>It owns what is shared by all producer threads: the immutable
+ * {@link RankSampler} distribution tables (so Zipf Vose alias tables are built
+ * once per dataset instead of per producer), the rank-to-value mappings of
+ * STRING and BYTES fields, and — for fields with at most
+ * {@link #CACHE_MAX_CARDINALITY} values — a cache of the values so that
  * composite values (names, addresses, URLs) and random payloads are built
  * once rather than per row. Values are deterministic per rank, so threads
  * racing to fill the same cache slot store equal values; the
@@ -36,24 +38,48 @@ public final class ValueGenerator {
      * fields, null otherwise.
      */
     private final LongFunction<byte[]>[] rankValues;
+    /**
+     * Per field: shared immutable rank sampler for categorical integral,
+     * STRING, and categorical BYTES fields; null otherwise.
+     */
+    private final RankSampler[] rankSamplers;
 
     @SuppressWarnings("unchecked")
     public ValueGenerator(ResolvedDataset dataset) {
         this.dataset = dataset;
         List<ResolvedDataset.Field> fields = dataset.fields();
         this.rankValues = new LongFunction[fields.size()];
+        this.rankSamplers = new RankSampler[fields.size()];
         for (int i = 0; i < fields.size(); i++) {
             ResolvedDataset.Field c = fields.get(i);
-            if (c.type() == FieldSpec.Type.STRING) {
-                rankValues[i] = stringValuesFor(c);
-            } else if (c.type() == FieldSpec.Type.BYTES && c.categorical()) {
-                rankValues[i] = bytesValuesFor(c);
+            switch (c.type()) {
+                case LONG, INT -> {
+                    if (c.categorical()) {
+                        rankSamplers[i] = RankSampler.of(c);
+                    }
+                }
+                case STRING -> {
+                    rankValues[i] = stringValuesFor(c);
+                    rankSamplers[i] = RankSampler.of(c);
+                }
+                case BYTES -> {
+                    if (c.categorical()) {
+                        rankValues[i] = bytesValuesFor(c);
+                        rankSamplers[i] = RankSampler.of(c);
+                    }
+                }
+                default -> { }
             }
         }
     }
 
     public ResolvedDataset dataset() {
         return dataset;
+    }
+
+    /** Shared immutable rank sampler for {@code field}, or null if the field does not sample ranks. */
+    public RankSampler rankSampler(int field) {
+        return rankSamplers[field];
     }
 
     /**
@@ -73,14 +99,14 @@ public final class ValueGenerator {
             long fieldSeed = Hashing.fieldSeed(dataset.seed(), c.name());
             generators[i] = switch (c.type()) {
                 case LONG, INT -> c.categorical()
-                        ? new FieldGenerator.CategoricalIntegral(c, fieldSeed)
+                        ? new FieldGenerator.CategoricalIntegral(c, fieldSeed, rankSamplers[i])
                         : new FieldGenerator.RangeIntegral(c);
                 case TIMESTAMP -> new FieldGenerator.Timestamp(c);
                 case SEQUENCE -> new FieldGenerator.Sequence(c, producerIdx);
                 case DOUBLE -> new FieldGenerator.DoubleField(c);
                 case BOOLEAN -> new FieldGenerator.BooleanField(c);
-                case STRING -> new FieldGenerator.StringField(c, rankValues[i]);
-                case BYTES -> new FieldGenerator.BytesField(c, rankValues[i]);
+                case STRING -> new FieldGenerator.StringField(c, rankSamplers[i], rankValues[i]);
+                case BYTES -> new FieldGenerator.BytesField(c, rankSamplers[i], rankValues[i]);
             };
         }
         return new ValueStream(Hashing.producerSeed(dataset.seed(), producerName.hashCode()), generators,

@@ -17,19 +17,36 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import dev.dimster.ConsumerProcMode;
+import dev.dimster.ConsumerType;
 import dev.dimster.datagen.RecordValues;
+import dev.dimster.datagen.spec.DatasetFormat;
 import dev.dimster.datagen.spec.DatasetResolver;
+import dev.dimster.kafka.ConsumerCallback;
+import dev.dimster.kafka.KafkaConsumerWrapper;
 import dev.dimster.kafka.KafkaProducerWrapper;
+import dev.dimster.spi.kafka.RawConsumer;
 import dev.dimster.spi.kafka.RawProducer;
 import dev.dimster.utils.distributor.MessageDistributorType;
 import dev.dimster.worker.commands.ClientHealth;
 import dev.dimster.worker.commands.ProducerWorkAssignment;
+import dev.dimster.worker.topology.ConsumerSet;
+import dev.dimster.worker.topology.VirtualConsumer;
+import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
+import org.apache.kafka.clients.consumer.ConsumerRecords;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
+import org.apache.kafka.clients.consumer.OffsetCommitCallback;
 import org.apache.kafka.clients.producer.Callback;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.clients.producer.RecordMetadata;
 import org.apache.kafka.common.Metric;
 import org.apache.kafka.common.MetricName;
+import org.apache.kafka.common.TopicPartition;
 import org.junit.Test;
+
+import java.util.Collection;
+import java.util.Properties;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Tests the producer lifecycle edges used by live /modify restarts. The fake
@@ -214,6 +231,127 @@ public class LocalWorkerProducerRestartTest {
         assertTrue("producer must be closed", slow.closed.get());
         assertEquals("no sends may slip through during stopAll", countAfterFlush, slow.sendCount.get());
         worker.close();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void removeProducersPartitionsInLinearTimeAndIgnoresUnownedNamesWithoutOrphanFlags() throws Exception {
+        LocalWorker worker = new LocalWorker(false);
+        int total = 1_000;
+        List<KafkaProducerWrapper> wrappers = new ArrayList<>(total);
+        List<FakeRawProducer> raws = new ArrayList<>(total);
+        for (int i = 0; i < total; i++) {
+            FakeRawProducer raw = new FakeRawProducer();
+            raws.add(raw);
+            wrappers.add(new KafkaProducerWrapper(raw, "orders", "producer-orders-i" + i, i, new int[0], false));
+        }
+        setField(worker, "producers", wrappers);
+
+        // Remove all even-indexed owned producers plus 200 names owned by other workers.
+        List<String> toRemove = new ArrayList<>();
+        for (int i = 0; i < total; i += 2) {
+            toRemove.add("producer-orders-i" + i);
+        }
+        for (int i = 0; i < 200; i++) {
+            toRemove.add("producer-other-worker-i" + i);
+        }
+
+        worker.removeProducers(toRemove);
+
+        List<KafkaProducerWrapper> remaining = (List<KafkaProducerWrapper>) getField(worker, "producers");
+        assertEquals(total / 2, remaining.size());
+        for (int i = 0; i < total; i++) {
+            boolean expectedClosed = (i % 2 == 0);
+            assertEquals("producer " + i + " close state", expectedClosed, raws.get(i).closed.get());
+        }
+        for (int i = 0; i < remaining.size(); i++) {
+            assertEquals("producer-orders-i" + (i * 2 + 1), remaining.get(i).clientName());
+        }
+
+        ConcurrentHashMap<String, AtomicBoolean> stopFlags =
+                (ConcurrentHashMap<String, AtomicBoolean>) getField(worker, "producerStopFlags");
+        assertTrue("no orphan stop flags should remain for unowned or removed producers", stopFlags.isEmpty());
+        worker.close();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void removeConsumersPartitionsWrappersAndConsumerSetInSinglePass() throws Exception {
+        LocalWorker worker = new LocalWorker(false);
+        int total = 30;
+        List<AutoCloseable> wrappers = new ArrayList<>(total);
+        List<VirtualConsumer> vcs = new ArrayList<>(total);
+        List<AtomicBoolean> closedFlags = new ArrayList<>(total);
+        ConsumerCallback noopCallback = new ConsumerCallback() {
+            @Override public void messageReceived(int payloadSize, long publishTimestampMillis,
+                                                  java.time.Instant deliveryTime,
+                                                  java.time.Instant processingStartTime) {}
+            @Override public void error() {}
+        };
+        for (int i = 0; i < total; i++) {
+            String name = "consumer-orders-g0-i" + i;
+            AtomicBoolean closed = new AtomicBoolean(false);
+            closedFlags.add(closed);
+            wrappers.add(new KafkaConsumerWrapper(
+                    new IdleRawConsumer(closed), new Properties(), noopCallback,
+                    "orders", name, 0, 0, 1, List.of(), false, null,
+                    DatasetFormat.RAW, ConsumerProcMode.BLOCKING, 0));
+            vcs.add(new VirtualConsumer("http://w0:8080", "orders", "g0", i, List.of()));
+        }
+        setField(worker, "consumers", wrappers);
+        setField(worker, "consumerSet", new ConsumerSet(
+                vcs, ConsumerType.CONSUMER_GROUP, 0, 0, 1, ConsumerProcMode.BLOCKING, 0));
+
+        List<String> toRemove = new ArrayList<>();
+        for (int i = 0; i < total; i += 2) {
+            toRemove.add("consumer-orders-g0-i" + i);
+        }
+        toRemove.add("consumer-not-on-this-worker-i99");
+
+        worker.removeConsumers(toRemove);
+
+        List<AutoCloseable> remaining = (List<AutoCloseable>) getField(worker, "consumers");
+        ConsumerSet remainingSet = (ConsumerSet) getField(worker, "consumerSet");
+        assertEquals(total / 2, remaining.size());
+        assertEquals(total / 2, remainingSet.consumers().size());
+        for (int i = 0; i < total; i++) {
+            assertEquals("consumer " + i + " close state", i % 2 == 0, closedFlags.get(i).get());
+        }
+        for (int i = 0; i < remaining.size(); i++) {
+            String expectedName = "consumer-orders-g0-i" + (i * 2 + 1);
+            assertEquals(expectedName, ((KafkaConsumerWrapper) remaining.get(i)).getName());
+            assertEquals(expectedName, remainingSet.consumers().get(i).name());
+        }
+
+        worker.stopAll();
+        worker.awaitStopComplete(Duration.ofSeconds(5));
+        worker.close();
+    }
+
+    private static Object getField(Object target, String fieldName) throws Exception {
+        Field f = target.getClass().getDeclaredField(fieldName);
+        f.setAccessible(true);
+        return f.get(target);
+    }
+
+    private static final class IdleRawConsumer implements RawConsumer<String, Object> {
+        private final AtomicBoolean closed;
+
+        IdleRawConsumer(AtomicBoolean closed) {
+            this.closed = closed;
+        }
+
+        @Override public void subscribe(Collection<String> topics, ConsumerRebalanceListener listener) {}
+        @Override public void assign(Collection<TopicPartition> partitions) {}
+        @Override public ConsumerRecords<String, Object> poll(Duration timeout) {
+            try { Thread.sleep(20); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            return ConsumerRecords.empty();
+        }
+        @Override public void commitSync(Map<TopicPartition, OffsetAndMetadata> offsets, Duration timeout) {}
+        @Override public void commitAsync(Map<TopicPartition, OffsetAndMetadata> offsets, OffsetCommitCallback cb) {}
+        @Override public Map<MetricName, ? extends Metric> metrics() { return Map.of(); }
+        @Override public void wakeup() {}
+        @Override public void close() { closed.set(true); }
     }
 
     private static long registerProducerInstance(LocalWorker worker, String name) throws Exception {

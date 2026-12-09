@@ -41,7 +41,8 @@ public class ProcessingTimeSimulator {
 
     // Continuous mode parallelism tracking (accessed only from poll loop - no sync needed)
     private long lastDeadlineNanos = 0;  // for sequential mode (procParallelism == 1)
-    private long[] workerLastDeadlineNanos;  // for constrained mode (procParallelism > 1)
+    // Primitive binary min-heap of worker deadlines for constrained mode (procParallelism > 1).
+    private long[] workerLastDeadlineNanos;
 
     public ProcessingTimeSimulator(int procMsMin, int procMsMax, int procParallelism) {
         this(procMsMin, procMsMax, procParallelism, false);
@@ -186,40 +187,32 @@ public class ProcessingTimeSimulator {
             MessageProcessor messageProcessor) {
 
         int batchSize = records.size();
-
-        // Generate processing times for all messages; non-NORMAL/CORRECTNESS get 0.
-        long[] processingTimes = new long[batchSize];
-        for (int i = 0; i < batchSize; i++) {
-            processingTimes[i] = appliesProcessingTime(records.get(i), format) ? randomProcMs() : 0;
+        // When at least as many workers exist as records in the batch, every record
+        // starts immediately on its own idle worker (identical to full parallelism).
+        if (procParallelism >= batchSize) {
+            return processBatchFullParallel(records, closing, callback, format, deliveryTime, messageProcessor);
         }
 
-        // Track cumulative work per worker (simulates work-stealing queue)
-        long[] workerCumulativeTimes = new long[procParallelism];
+        // Binary min-heap of cumulative work per worker (all 0s is already a valid heap).
+        long[] workerHeap = new long[procParallelism];
+        long maxWorkerTime = 0;
 
-        // Assign each record to worker with least cumulative work
         for (int i = 0; i < batchSize; i++) {
-            // Find worker with minimum cumulative time
-            int minWorker = 0;
-            long minTime = workerCumulativeTimes[0];
-            for (int w = 1; w < procParallelism; w++) {
-                if (workerCumulativeTimes[w] < minTime) {
-                    minTime = workerCumulativeTimes[w];
-                    minWorker = w;
-                }
-            }
+            long procMs = appliesProcessingTime(records.get(i), format) ? randomProcMs() : 0;
 
-            // Message starts after all prior messages in this worker's queue finish
-            Instant startTime = deliveryTime.plusMillis(workerCumulativeTimes[minWorker]);
+            // Message starts after all prior messages on the least-loaded worker finish.
+            long minTime = workerHeap[0];
+            Instant startTime = deliveryTime.plusMillis(minTime);
             messageProcessor.processMessage(i, startTime);
 
-            // Add this message's processing time to worker cumulative
-            workerCumulativeTimes[minWorker] += processingTimes[i];
-        }
-
-        // Find max worker time (slowest worker determines total batch time)
-        long maxWorkerTime = 0;
-        for (int w = 0; w < procParallelism; w++) {
-            maxWorkerTime = Math.max(maxWorkerTime, workerCumulativeTimes[w]);
+            if (procMs > 0) {
+                long updated = minTime + procMs;
+                workerHeap[0] = updated;
+                if (updated > maxWorkerTime) {
+                    maxWorkerTime = updated;
+                }
+                siftDownRoot(workerHeap, procParallelism);
+            }
         }
 
         // Sleep once for the slowest worker's time (simulating concurrent workers finishing)
@@ -338,25 +331,40 @@ public class ProcessingTimeSimulator {
 
             return startOffsetMs;
         } else {
-            // Constrained parallelism: pick worker with earliest deadline (load balancing)
-            int workerIdx = 0;
+            // Constrained parallelism: root of min-heap holds the earliest-available worker deadline.
             long minDeadline = workerLastDeadlineNanos[0];
-            for (int i = 1; i < procParallelism; i++) {
-                if (workerLastDeadlineNanos[i] < minDeadline) {
-                    minDeadline = workerLastDeadlineNanos[i];
-                    workerIdx = i;
-                }
-            }
-
             long currentNanos = System.nanoTime();
-            long startOffsetNanos = Math.max(0, workerLastDeadlineNanos[workerIdx] - currentNanos);
+            long startOffsetNanos = Math.max(0, minDeadline - currentNanos);
             long startOffsetMs = TimeUnit.NANOSECONDS.toMillis(startOffsetNanos);
 
-            // Update this worker's deadline
-            workerLastDeadlineNanos[workerIdx] = currentNanos + startOffsetNanos + TimeUnit.MILLISECONDS.toNanos(procMs);
+            // Advance that worker's deadline (always >= minDeadline) and restore heap order in O(log W).
+            workerLastDeadlineNanos[0] = currentNanos + startOffsetNanos + TimeUnit.MILLISECONDS.toNanos(procMs);
+            siftDownRoot(workerLastDeadlineNanos, procParallelism);
 
             return startOffsetMs;
         }
+    }
+
+    /** Restores binary min-heap order after increasing the root element {@code heap[0]}. */
+    private static void siftDownRoot(long[] heap, int size) {
+        long value = heap[0];
+        int idx = 0;
+        int half = size >>> 1;
+        while (idx < half) {
+            int child = (idx << 1) + 1;
+            long childVal = heap[child];
+            int right = child + 1;
+            if (right < size && heap[right] < childVal) {
+                child = right;
+                childVal = heap[right];
+            }
+            if (value <= childVal) {
+                break;
+            }
+            heap[idx] = childVal;
+            idx = child;
+        }
+        heap[idx] = value;
     }
 
     /**

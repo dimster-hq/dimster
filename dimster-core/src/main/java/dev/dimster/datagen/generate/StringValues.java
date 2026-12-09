@@ -66,9 +66,31 @@ public abstract class StringValues {
         };
     }
 
-    /** The value space of a kind without building it (used for validation). */
+    /**
+     * The value space of a kind computed directly from dictionary sizes and kind
+     * constants without instantiating samplers or alias tables (used for validation).
+     */
     public static long valueSpace(FieldSpec.Kind kind, int minLength, int maxLength, int minWords, int maxWords) {
-        return of(kind, 0, minLength, maxLength, minWords, maxWords).valueSpace();
+        return switch (kind) {
+            case FIRST_NAME -> Dictionary.FIRST_NAMES.size();
+            case LAST_NAME -> Dictionary.LAST_NAMES.size();
+            case CITY -> Dictionary.CITIES.size();
+            case COUNTRY -> Dictionary.COUNTRIES.size();
+            case DOMAIN -> Dictionary.DOMAINS.size();
+            case USER_AGENT -> Dictionary.USER_AGENTS.size();
+            case WORD -> Dictionary.WORDS.size();
+            case FULL_NAME -> saturatingProduct(Dictionary.FIRST_NAMES.size(), Dictionary.LAST_NAMES.size());
+            case STREET_ADDRESS -> saturatingProduct(
+                    StreetAddress.MAX_NUMBER, Dictionary.STREET_NAMES.size(), Dictionary.STREET_SUFFIXES.size());
+            case EMAIL -> saturatingProduct(
+                    Dictionary.FIRST_NAMES.size(), Dictionary.LAST_NAMES.size(),
+                    Dictionary.EMAIL_DOMAINS.size(), Email.PATTERNS);
+            case URL -> saturatingProduct(Dictionary.DOMAINS.size(), Dictionary.WORDS.size());
+            case SENTENCE -> saturatingPower(Dictionary.WORDS.size(), minWords);
+            case ALPHANUMERIC -> saturatingPower(Alphanumeric.ALPHABET.length, maxLength);
+            case IP -> 223L * 256 * 256 * 256;
+            case UUID -> Long.MAX_VALUE;
+        };
     }
 
     // ─── Dictionary kinds ────────────────────────────────────────────────
@@ -106,9 +128,43 @@ public abstract class StringValues {
         byte[] pick(SplittableRandom rnd) {
             return entries[sampler.sample(rnd) - 1];
         }
+    }
 
-        long size() {
-            return entries.length;
+    /**
+     * Lazily initialized, JVM-wide shared {@link Part} instances for composite
+     * string kinds so each dictionary's Zipf alias table is built at most once
+     * instead of per field / per dataset.
+     */
+    private enum SharedPart {
+        FIRST_NAMES(Dictionary.FIRST_NAMES, 0.8),
+        LAST_NAMES(Dictionary.LAST_NAMES, 0.8),
+        STREET_NAMES(Dictionary.STREET_NAMES, 0.8),
+        STREET_SUFFIXES(Dictionary.STREET_SUFFIXES, 1.2),
+        EMAIL_DOMAINS(Dictionary.EMAIL_DOMAINS, 1.2),
+        DOMAINS(Dictionary.DOMAINS, 1.0),
+        WORDS(Dictionary.WORDS, 1.0);
+
+        private final Dictionary dictionary;
+        private final double skew;
+        private volatile Part part;
+
+        SharedPart(Dictionary dictionary, double skew) {
+            this.dictionary = dictionary;
+            this.skew = skew;
+        }
+
+        Part get() {
+            Part p = part;
+            if (p == null) {
+                synchronized (this) {
+                    p = part;
+                    if (p == null) {
+                        p = new Part(dictionary, skew);
+                        part = p;
+                    }
+                }
+            }
+            return p;
         }
     }
 
@@ -136,8 +192,8 @@ public abstract class StringValues {
 
     /** "Mary Smith". */
     static final class FullName extends Seeded {
-        private final Part first = new Part(Dictionary.FIRST_NAMES, 0.8);
-        private final Part last = new Part(Dictionary.LAST_NAMES, 0.8);
+        private final Part first = SharedPart.FIRST_NAMES.get();
+        private final Part last = SharedPart.LAST_NAMES.get();
 
         FullName(long fieldSeed) {
             super(fieldSeed);
@@ -150,16 +206,20 @@ public abstract class StringValues {
 
         @Override
         long valueSpace() {
-            return saturatingProduct(first.size(), last.size());
+            return StringValues.valueSpace(FieldSpec.Kind.FULL_NAME, 0, 0, 0, 0);
         }
     }
 
     /** "1234 Oak Avenue". */
     static final class StreetAddress extends Seeded {
         private static final int MAX_NUMBER = 9999;
-        private final ZipfSampler number = new ZipfSampler(MAX_NUMBER, 0.5);
-        private final Part street = new Part(Dictionary.STREET_NAMES, 0.8);
-        private final Part suffix = new Part(Dictionary.STREET_SUFFIXES, 1.2);
+        // Initialization-on-demand holder so the alias table is built once and never during valueSpace().
+        private static final class NumberSamplerHolder {
+            static final ZipfSampler INSTANCE = new ZipfSampler(MAX_NUMBER, 0.5);
+        }
+        private final ZipfSampler number = NumberSamplerHolder.INSTANCE;
+        private final Part street = SharedPart.STREET_NAMES.get();
+        private final Part suffix = SharedPart.STREET_SUFFIXES.get();
 
         StreetAddress(long fieldSeed) {
             super(fieldSeed);
@@ -174,16 +234,16 @@ public abstract class StringValues {
 
         @Override
         long valueSpace() {
-            return saturatingProduct(MAX_NUMBER, street.size(), suffix.size());
+            return StringValues.valueSpace(FieldSpec.Kind.STREET_ADDRESS, 0, 0, 0, 0);
         }
     }
 
     /** "mary.smith@gmail.com", "msmith@...", "mary_smith1987@...", etc. */
     static final class Email extends Seeded {
         private static final int PATTERNS = 5;
-        private final Part first = new Part(Dictionary.FIRST_NAMES, 0.8);
-        private final Part last = new Part(Dictionary.LAST_NAMES, 0.8);
-        private final Part domain = new Part(Dictionary.EMAIL_DOMAINS, 1.2);
+        private final Part first = SharedPart.FIRST_NAMES.get();
+        private final Part last = SharedPart.LAST_NAMES.get();
+        private final Part domain = SharedPart.EMAIL_DOMAINS.get();
 
         Email(long fieldSeed) {
             super(fieldSeed);
@@ -213,14 +273,14 @@ public abstract class StringValues {
 
         @Override
         long valueSpace() {
-            return saturatingProduct(first.size(), last.size(), domain.size(), PATTERNS);
+            return StringValues.valueSpace(FieldSpec.Kind.EMAIL, 0, 0, 0, 0);
         }
     }
 
     /** "https://www.amazon.com/time/house?id=4821". */
     static final class Url extends Seeded {
-        private final Part domain = new Part(Dictionary.DOMAINS, 1.0);
-        private final Part word = new Part(Dictionary.WORDS, 1.0);
+        private final Part domain = SharedPart.DOMAINS.get();
+        private final Part word = SharedPart.WORDS.get();
 
         Url(long fieldSeed) {
             super(fieldSeed);
@@ -240,14 +300,13 @@ public abstract class StringValues {
 
         @Override
         long valueSpace() {
-            // Counting one path segment only; the real space is far larger.
-            return saturatingProduct(domain.size(), word.size());
+            return StringValues.valueSpace(FieldSpec.Kind.URL, 0, 0, 0, 0);
         }
     }
 
     /** "The house was not far from the old road." */
     static final class Sentence extends Seeded {
-        private final Part word = new Part(Dictionary.WORDS, 1.0);
+        private final Part word = SharedPart.WORDS.get();
         private final int minWords;
         private final int maxWords;
 
@@ -273,7 +332,7 @@ public abstract class StringValues {
 
         @Override
         long valueSpace() {
-            return saturatingPower(word.size(), minWords);
+            return StringValues.valueSpace(FieldSpec.Kind.SENTENCE, 0, 0, minWords, maxWords);
         }
     }
 

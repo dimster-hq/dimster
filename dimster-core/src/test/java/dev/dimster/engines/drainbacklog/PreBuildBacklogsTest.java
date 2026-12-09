@@ -415,6 +415,141 @@ public class PreBuildBacklogsTest {
         assertTrue("All test topics should be cleaned up after resumed completion", admin.listTopicNames().isEmpty());
     }
 
+    @Test
+    public void pre_build_with_many_existing_reuse_topics_lists_cluster_topics_once() throws Exception {
+        StringBuilder scenarios = new StringBuilder("scenarios:\n");
+        for (int i = 1; i <= 12; i++) {
+            scenarios.append("  - name: s").append(i).append("\n")
+                    .append("    partitionsPerTopic: [").append(i).append("]\n");
+        }
+        DrainBacklogWorkload wl = parseWorkload("""
+                  backlogMessages: 2000
+                  sampleRateMillis: 10
+                  reuseTopic: true
+                  preBuildBacklogs: true
+                  preBuildBacklogCooldownSeconds: 30
+                """, scenarios.toString());
+
+        List<TestPoint> pts = ScenarioExpander.expand(wl.baseWorkload, wl.scenarios, null, wl.drainBacklogConfig);
+        List<String> events = new ArrayList<>();
+        FakeRawAdmin admin = new FakeRawAdmin(events);
+        Set<String> expectedKept = new LinkedHashSet<>();
+        for (TestPoint pt : pts) {
+            expectedKept.add(seedKeptTopic(admin, pt, 2000));
+        }
+
+        // Snapshot listTopicNames() right as test point 0 starts (connect #13, after all 12 pre-build entries).
+        FakeWorker worker = new FakeWorker(admin, events, 2000);
+        AtomicInteger preBuildListCalls = new AtomicInteger(-1);
+        TestDrainBacklogEngine engine = newEngine(wl, admin, worker, events, new AtomicBoolean(false));
+        engine.onOpenCluster = connectCount -> {
+            if (connectCount == 13) {
+                preBuildListCalls.set(admin.listTopicNamesCalls.get());
+            }
+        };
+
+        DrainBacklogResult result = engine.run();
+
+        assertEquals("all 12 scenarios must complete", 12, result.scenarioResults.size());
+        assertTrue("zero builds when all 12 kept topics exist",
+                events.stream().noneMatch(e -> e.startsWith("build:")));
+        assertEquals("preBuildBacklogs must list cluster topics only once for all 12 kept backlogs",
+                1, preBuildListCalls.get());
+        assertEquals(expectedKept, admin.listTopicNames());
+    }
+
+    @Test
+    public void pre_build_from_scratch_lists_topics_once_and_retains_all_backlogs_until_last_use() throws Exception {
+        // 10 distinct backlogs built upfront, then each drained cleanly and deleted after last use.
+        StringBuilder scenarios = new StringBuilder("scenarios:\n");
+        for (int i = 1; i <= 10; i++) {
+            scenarios.append("  - name: s").append(i).append("\n")
+                    .append("    partitionsPerTopic: [").append(i).append("]\n");
+        }
+        DrainBacklogWorkload wl = parseWorkload("""
+                  backlogMessages: 2000
+                  sampleRateMillis: 10
+                  reuseBacklog: true
+                  preBuildBacklogs: true
+                  preBuildBacklogCooldownSeconds: 0
+                """, scenarios.toString());
+
+        List<String> events = new ArrayList<>();
+        FakeRawAdmin admin = new FakeRawAdmin(events);
+        AtomicInteger preBuildListCalls = new AtomicInteger(-1);
+
+        FakeWorker worker = new FakeWorker(admin, events, 2000);
+        TestDrainBacklogEngine engine = newEngine(wl, admin, worker, events, new AtomicBoolean(false));
+        // Snapshot right as test point 0 starts (connect #11, after all 10 pre-build entries).
+        engine.onOpenCluster = connectCount -> {
+            if (connectCount == 11) {
+                preBuildListCalls.set(admin.listTopicNamesCalls.get());
+            }
+        };
+
+        DrainBacklogResult result = engine.run();
+
+        assertEquals(10, result.scenarioResults.size());
+        assertEquals(10, events.stream().filter(e -> e.startsWith("build:")).count());
+        assertEquals(10, events.stream().filter(e -> e.startsWith("drain:")).count());
+        // Only the initial leftover cleanup before the first build lists topics during pre-build.
+        assertEquals("pre-build from scratch should list topics once (initial cleanup), not per backlog",
+                1, preBuildListCalls.get());
+        assertTrue("all temporary backlog topics must be deleted after last use", admin.listTopicNames().isEmpty());
+    }
+
+    @Test
+    public void pre_build_rebuilds_unusable_kept_topic_while_keeping_cached_topic_list_accurate() throws Exception {
+        DrainBacklogWorkload wl = parseWorkload("""
+                  backlogMessages: 2000
+                  sampleRateMillis: 10
+                  reuseTopic: true
+                  preBuildBacklogs: true
+                  preBuildBacklogCooldownSeconds: 15
+                """, """
+                scenarios:
+                  - name: s1
+                    partitionsPerTopic: [2]
+                  - name: s2
+                    partitionsPerTopic: [4]
+                  - name: s3
+                    partitionsPerTopic: [6]
+                """);
+
+        List<TestPoint> pts = ScenarioExpander.expand(wl.baseWorkload, wl.scenarios, null, wl.drainBacklogConfig);
+        List<String> events = new ArrayList<>();
+        FakeRawAdmin admin = new FakeRawAdmin(events);
+        // s1 complete, s2 unusable (only 100 records instead of 2000), s3 absent.
+        String kept1 = seedKeptTopic(admin, pts.get(0), 2000);
+        String kept2 = seedKeptTopic(admin, pts.get(1), 100);
+        String kept3 = TopicReuse.topicNames(pts.get(2), KafkaCluster.PERSISTENT_TOPIC_PREFIX,
+                BacklogReuse.identity(pts.get(2))).get(0);
+
+        AtomicInteger preBuildListCalls = new AtomicInteger(-1);
+
+        FakeWorker worker = new FakeWorker(admin, events, 2000);
+        TestDrainBacklogEngine engine = newEngine(wl, admin, worker, events, new AtomicBoolean(false));
+        // Snapshot right as test point 0 starts (connect #4, after all 3 pre-build entries).
+        engine.onOpenCluster = connectCount -> {
+            if (connectCount == 4) {
+                preBuildListCalls.set(admin.listTopicNamesCalls.get());
+            }
+        };
+        DrainBacklogResult result = engine.run();
+
+        assertEquals(List.of("build:" + kept2, "build:" + kept3),
+                events.stream().filter(e -> e.startsWith("build:")).toList());
+        assertTrue("unusable kept topic must be deleted before rebuild: " + events,
+                events.contains("deleteTopics:[" + kept2 + "]"));
+        // 1 upfront topic snapshot + 1 initial cleanup before the first build (2 total).
+        assertEquals("expected exactly 2 listTopicNames calls during pre-build (snapshot + initial cleanup)",
+                2, preBuildListCalls.get());
+        assertEquals(Boolean.TRUE, result.scenarioResults.get(0).tests.get(0).drain.reusedTopic);
+        assertNull(result.scenarioResults.get(1).tests.get(0).drain.reusedTopic);
+        assertNull(result.scenarioResults.get(2).tests.get(0).drain.reusedTopic);
+        assertEquals(Set.of(kept1, kept2, kept3), admin.listTopicNames());
+    }
+
     // ─── Test helpers ──────────────────────────────────────────────────
 
     private static String seedKeptTopic(FakeRawAdmin admin, TestPoint point, long records) {
@@ -453,6 +588,8 @@ public class PreBuildBacklogsTest {
     private static final class TestDrainBacklogEngine extends DrainBacklogEngine {
         private final FakeRawAdmin admin;
         private final List<String> events;
+        private final AtomicInteger openClusterCalls = new AtomicInteger();
+        java.util.function.IntConsumer onOpenCluster;
 
         TestDrainBacklogEngine(DrainBacklogWorkload workload, Worker worker, TopologyPlanner planner,
                                AtomicBoolean stopRequested, FakeRawAdmin admin, List<String> events) {
@@ -463,6 +600,10 @@ public class PreBuildBacklogsTest {
 
         @Override
         protected void openCluster(KafkaConfig config) {
+            int count = openClusterCalls.incrementAndGet();
+            if (onOpenCluster != null) {
+                onOpenCluster.accept(count);
+            }
             this.cluster = new KafkaCluster(admin, config, null);
         }
 
@@ -484,6 +625,7 @@ public class PreBuildBacklogsTest {
         private final Map<String, Integer> topics = new LinkedHashMap<>();
         private final Map<TopicPartition, Long> startOffsets = new LinkedHashMap<>();
         private final Map<TopicPartition, Long> endOffsets = new LinkedHashMap<>();
+        final AtomicInteger listTopicNamesCalls = new AtomicInteger();
 
         FakeRawAdmin(List<String> events) {
             this.events = events;
@@ -526,6 +668,7 @@ public class PreBuildBacklogsTest {
 
         @Override
         public Set<String> listTopicNames() {
+            listTopicNamesCalls.incrementAndGet();
             return new LinkedHashSet<>(topics.keySet());
         }
 

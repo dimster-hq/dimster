@@ -108,9 +108,9 @@ abstract class FieldGenerator {
         private final long offset;
         private final long fieldSeed;
 
-        CategoricalIntegral(ResolvedDataset.Field c, long fieldSeed) {
+        CategoricalIntegral(ResolvedDataset.Field c, long fieldSeed, RankSampler ranks) {
             super(c);
-            this.ranks = RankSampler.of(c);
+            this.ranks = ranks;
             this.scramble = c.scramble();
             this.min = (long) c.min();
             this.domain = DatasetResolver.domainSize((long) c.min(), (long) c.max());
@@ -292,9 +292,9 @@ abstract class FieldGenerator {
         private final LongFunction<byte[]> values;
         private byte[] value;
 
-        StringField(ResolvedDataset.Field c, LongFunction<byte[]> values) {
+        StringField(ResolvedDataset.Field c, RankSampler ranks, LongFunction<byte[]> values) {
             super(c);
-            this.ranks = RankSampler.of(c);
+            this.ranks = ranks;
             this.values = values;
         }
 
@@ -330,9 +330,9 @@ abstract class FieldGenerator {
         private byte[] value;
 
         /** @param values rank -> value, or null for a field without a cardinality */
-        BytesField(ResolvedDataset.Field c, LongFunction<byte[]> values) {
+        BytesField(ResolvedDataset.Field c, RankSampler ranks, LongFunction<byte[]> values) {
             super(c);
-            this.ranks = values != null ? RankSampler.of(c) : null;
+            this.ranks = ranks;
             this.values = values;
             this.minLength = c.minLength();
             this.maxLength = c.maxLength();

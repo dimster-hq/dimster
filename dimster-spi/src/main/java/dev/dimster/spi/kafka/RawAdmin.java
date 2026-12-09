@@ -5,6 +5,7 @@ import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.TopicPartition;
 
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 
@@ -42,6 +43,25 @@ public interface RawAdmin extends AutoCloseable {
      * Empty map if the group has no committed offsets yet.
      */
     Map<TopicPartition, OffsetAndMetadata> committedOffsets(String groupId);
+
+    /**
+     * Batched variant of {@link #committedOffsets(String)} across multiple groups.
+     * Implementations should issue a single multi-group {@code listConsumerGroupOffsets}
+     * RPC so lag polling scales with partitions rather than issuing O(G) serial RPCs.
+     */
+    default Map<String, Map<TopicPartition, OffsetAndMetadata>> committedOffsets(Collection<String> groupIds) {
+        if (groupIds.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Map<TopicPartition, OffsetAndMetadata>> out = new LinkedHashMap<>(groupIds.size());
+        for (String groupId : groupIds) {
+            if (!out.containsKey(groupId)) {
+                Map<TopicPartition, OffsetAndMetadata> offsets = committedOffsets(groupId);
+                out.put(groupId, offsets != null ? offsets : Map.of());
+            }
+        }
+        return out;
+    }
 
     /** Returns the latest (high-watermark) offsets for the given partitions. */
     Map<TopicPartition, Long> endOffsets(Set<TopicPartition> partitions);
@@ -87,6 +107,26 @@ public interface RawAdmin extends AutoCloseable {
      * the share-partition start offset for diagnostic / inspect callers.
      */
     Map<TopicPartition, Long> shareGroupLag(String groupId);
+
+    /**
+     * Batched variant of {@link #shareGroupLag(String)} across multiple share groups.
+     * Implementations issue one multi-group {@code listShareGroupOffsets} RPC (and on
+     * 4.1, one deduplicated {@code listOffsets} RPC across all partitions) rather than
+     * polling each group serially. Every requested group appears as a key in the result.
+     */
+    default Map<String, Map<TopicPartition, Long>> shareGroupLag(Collection<String> groupIds) {
+        if (groupIds.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Map<TopicPartition, Long>> out = new LinkedHashMap<>(groupIds.size());
+        for (String groupId : groupIds) {
+            if (!out.containsKey(groupId)) {
+                Map<TopicPartition, Long> lag = shareGroupLag(groupId);
+                out.put(groupId, lag != null ? lag : Map.of());
+            }
+        }
+        return out;
+    }
 
     /**
      * Returns per-partition share-group offset state — both the share-partition
