@@ -107,7 +107,7 @@ Initial public release.
 
 - `dimster deploy` now restarts Prometheus when its scrape configuration changes; previously a changed configuration was only picked up after a manual restart.
 
-## [Unreleased]
+## [0.7.0]
 
 ### Added
 
