@@ -1,5 +1,6 @@
 package dev.dimster.worker;
 
+import dev.dimster.datagen.spec.ResolvedDataset;
 import static dev.dimster.stats.StatsCollector.E2E_LATENCY_MAX_MICROS;
 import static dev.dimster.stats.StatsCollector.NON_E2E_LATENCY_MAX_MICROS;
 
@@ -20,6 +21,7 @@ import java.util.Map;
 import java.net.http.HttpTimeoutException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.zip.DataFormatException;
 
@@ -41,7 +43,6 @@ import dev.dimster.availability.AvailabilityConfig;
 import dev.dimster.availability.AvailabilityRecorder;
 import dev.dimster.availability.AvailabilityResult;
 import dev.dimster.availability.ProbeAssignment;
-import dev.dimster.datagen.ResolvedDataset;
 import dev.dimster.engines.correctness.CorrectnessConfig;
 import dev.dimster.engines.correctness.CorrectnessResult;
 import dev.dimster.kafka.KafkaConfig;
@@ -68,10 +69,16 @@ public class RemoteWorkerClient implements Worker {
     // adjustPublishRate() to divide the global publish rate evenly across producer workers.
     private volatile int activeProducerWorkerCount = 0;
 
+    // Client-side ownership maps (client name -> worker URL) maintained across create/add/restart
+    // so removeProducers/removeConsumers route each name only to its owning worker (O(K) total)
+    // instead of broadcasting all K names to every worker (O(W * K)).
+    private final Map<String, String> producerWorkersByName = new ConcurrentHashMap<>();
+    private final Map<String, String> consumerWorkersByName = new ConcurrentHashMap<>();
+
     public RemoteWorkerClient(TopologyPlanner planner) {
         this.planner = planner;
 
-        log.info("Mode: {} - producers: {} - consumers: {}", planner.mode(),
+        log.debug("Mode: {} - producers: {} - consumers: {}", planner.mode(),
                 planner.producerWorkers(), planner.consumerWorkers());
 
         // this.httpClient = HttpClient.newBuilder()
@@ -101,9 +108,10 @@ public class RemoteWorkerClient implements Worker {
         Map<String, List<VirtualProducer>> byWorker = new LinkedHashMap<>();
         for (VirtualProducer vp : producers) {
             byWorker.computeIfAbsent(vp.worker(), k -> new ArrayList<>()).add(vp);
+            producerWorkersByName.put(vp.name(), vp.worker());
         }
         this.activeProducerWorkerCount = byWorker.size();
-        log.info("Distributing {} producers across {} workers",
+        log.debug("Distributing {} producers across {} workers",
                 producers.size(), activeProducerWorkerCount);
 
         List<CompletableFuture<Void>> futures = byWorker.entrySet().stream().map(entry -> {
@@ -124,6 +132,7 @@ public class RemoteWorkerClient implements Worker {
         Map<String, List<VirtualConsumer>> byWorker = new LinkedHashMap<>();
         for (VirtualConsumer vc : consumerSet.consumers()) {
             byWorker.computeIfAbsent(vc.worker(), k -> new ArrayList<>()).add(vc);
+            consumerWorkersByName.put(vc.name(), vc.worker());
         }
 
         ConsumerType type = consumerSet.consumerType();
@@ -132,7 +141,7 @@ public class RemoteWorkerClient implements Worker {
         int procParallelism = consumerSet.consumerProcParallelism();
         ConsumerProcMode procMode = consumerSet.consumerProcMode();
         int procCapacity = consumerSet.consumerProcCapacity();
-        log.info("Distributing {} consumers across {} workers",
+        log.debug("Distributing {} consumers across {} workers",
                 consumerSet.consumers().size(), byWorker.size());
 
         List<CompletableFuture<Void>> futures = byWorker.entrySet().stream().map(entry -> {
@@ -190,6 +199,8 @@ public class RemoteWorkerClient implements Worker {
     public void stopAll() {
         sendPost(planner.allWorkers(), "/stop-all", new byte[0]);
         activeProducerWorkerCount = 0;
+        producerWorkersByName.clear();
+        consumerWorkersByName.clear();
     }
 
     @Override
@@ -218,6 +229,11 @@ public class RemoteWorkerClient implements Worker {
     @Override
     public void pauseProducers() throws IOException {
         sendPost(planner.producerWorkers(), "/pause-producers", new byte[0]);
+    }
+
+    @Override
+    public void flushProducers() throws IOException {
+        sendPost(planner.producerWorkers(), "/flush-producers", new byte[0]);
     }
 
     @Override
@@ -340,6 +356,7 @@ public class RemoteWorkerClient implements Worker {
         Map<String, List<VirtualProducer>> byWorker = new LinkedHashMap<>();
         for (VirtualProducer vp : producers) {
             byWorker.computeIfAbsent(vp.worker(), k -> new ArrayList<>()).add(vp);
+            producerWorkersByName.put(vp.name(), vp.worker());
         }
         // We deliberately do NOT recompute activeProducerWorkerCount here.
         // Tracking precise per-worker producer counts from the client side
@@ -357,19 +374,14 @@ public class RemoteWorkerClient implements Worker {
     }
 
     /**
-     * Per-worker name routing for remove ops. Caller supplies a flat name
-     * list; we split it by walking the topology to find each name's
-     * current worker. Names with no current owner are ignored — they were
-     * either already removed or never existed.
+     * Per-worker name routing for remove ops. Each known name is routed only to
+     * its owning worker (captured from create/add/restart); any unmapped name
+     * falls back to broadcasting to the relevant worker pool so removals never
+     * silently drop.
      */
     @Override
     public void removeProducers(List<String> producerNames) throws IOException {
-        if (producerNames.isEmpty()) return;
-        // Names don't carry their host worker, and tracking per-worker
-        // ownership client-side would duplicate state held in the
-        // topology. Broadcast to all producer workers; LocalWorker
-        // ignores names it doesn't host.
-        sendPost(planner.producerWorkers(), "/remove-producers", writeBytes(producerNames));
+        routeRemovals(producerNames, producerWorkersByName, planner.producerWorkers(), "/remove-producers");
     }
 
     @Override
@@ -377,6 +389,7 @@ public class RemoteWorkerClient implements Worker {
         Map<String, List<VirtualProducer>> byWorker = new LinkedHashMap<>();
         for (VirtualProducer vp : producers) {
             byWorker.computeIfAbsent(vp.worker(), k -> new ArrayList<>()).add(vp);
+            producerWorkersByName.put(vp.name(), vp.worker());
         }
         List<CompletableFuture<Void>> futures = byWorker.entrySet().stream()
                 .map(e -> sendPostAsync(e.getKey(), "/restart-producers", writeBytes(e.getValue())))
@@ -389,6 +402,7 @@ public class RemoteWorkerClient implements Worker {
         Map<String, List<VirtualConsumer>> byWorker = new LinkedHashMap<>();
         for (VirtualConsumer vc : consumers.consumers()) {
             byWorker.computeIfAbsent(vc.worker(), k -> new ArrayList<>()).add(vc);
+            consumerWorkersByName.put(vc.name(), vc.worker());
         }
         List<CompletableFuture<Void>> futures = byWorker.entrySet().stream()
                 .map(e -> {
@@ -403,11 +417,7 @@ public class RemoteWorkerClient implements Worker {
 
     @Override
     public void removeConsumers(List<String> consumerNames) throws IOException {
-        // Consumer names don't encode their host worker; without an
-        // authoritative topology lookup we'd have to broadcast. Broadcasting
-        // is correct (LocalWorker silently ignores names it doesn't host)
-        // and the workers per close are bounded — keep it simple.
-        sendPost(planner.consumerWorkers(), "/remove-consumers", writeBytes(consumerNames));
+        routeRemovals(consumerNames, consumerWorkersByName, planner.consumerWorkers(), "/remove-consumers");
     }
 
     @Override
@@ -415,6 +425,7 @@ public class RemoteWorkerClient implements Worker {
         Map<String, List<VirtualConsumer>> byWorker = new LinkedHashMap<>();
         for (VirtualConsumer vc : consumers.consumers()) {
             byWorker.computeIfAbsent(vc.worker(), k -> new ArrayList<>()).add(vc);
+            consumerWorkersByName.put(vc.name(), vc.worker());
         }
         List<CompletableFuture<Void>> futures = byWorker.entrySet().stream()
                 .map(e -> {
@@ -425,6 +436,36 @@ public class RemoteWorkerClient implements Worker {
                 })
                 .toList();
         CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
+    }
+
+    /** Routes remove requests to each name's owning worker, falling back to broadcast only for unknown names. */
+    private void routeRemovals(List<String> names, Map<String, String> ownership,
+                               List<String> fallbackWorkers, String endpoint) {
+        if (names.isEmpty()) return;
+        Map<String, List<String>> byWorker = new LinkedHashMap<>();
+        List<String> unmapped = null;
+        for (String name : names) {
+            String worker = ownership.get(name);
+            if (worker != null) {
+                byWorker.computeIfAbsent(worker, k -> new ArrayList<>()).add(name);
+            } else {
+                if (unmapped == null) unmapped = new ArrayList<>();
+                unmapped.add(name);
+            }
+        }
+        if (unmapped != null) {
+            for (String worker : fallbackWorkers) {
+                byWorker.computeIfAbsent(worker, k -> new ArrayList<>()).addAll(unmapped);
+            }
+        }
+        if (byWorker.isEmpty()) return;
+        List<CompletableFuture<Void>> futures = byWorker.entrySet().stream()
+                .map(e -> sendPostAsync(e.getKey(), endpoint, writeBytes(e.getValue())))
+                .toList();
+        CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).join();
+        for (String name : names) {
+            ownership.remove(name);
+        }
     }
 
     private byte[] writeBytes(Object payload) {

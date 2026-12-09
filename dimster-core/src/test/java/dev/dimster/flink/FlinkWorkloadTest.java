@@ -285,4 +285,19 @@ public class FlinkWorkloadTest {
                 drain.drainBacklogConfig).getFirst();
         assertEquals(2, point.flink().parallelism);
     }
+
+    /** The filtered drain example drains one backlog with and without a filter, ending on idle. */
+    @Test
+    public void filteredDrainExampleExpands() throws Exception {
+        var drain = YAML.readValue(new java.io.File("../run/workloads/flink-test/quick-flink-drain-backlog-filter.yaml"),
+                dev.dimster.engines.drainbacklog.DrainBacklogWorkload.class);
+        List<TestPoint> points = ScenarioExpander.expand(drain.baseWorkload, drain.scenarios, null,
+                drain.drainBacklogConfig);
+        assertEquals(2, points.size());
+        assertTrue(points.get(1).flink().sql.contains("WHERE"));
+        assertTrue(points.stream().allMatch(p -> p.drainBacklogConfig().drainIdleSeconds == 15));
+        // The query is drain-side, so both test points drain the one backlog.
+        assertEquals(dev.dimster.engines.drainbacklog.BacklogReuse.identity(points.get(0)),
+                dev.dimster.engines.drainbacklog.BacklogReuse.identity(points.get(1)));
+    }
 }

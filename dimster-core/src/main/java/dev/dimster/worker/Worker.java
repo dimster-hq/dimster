@@ -9,7 +9,7 @@ import dev.dimster.ProducerRateSchedule;
 import dev.dimster.availability.AvailabilityConfig;
 import dev.dimster.availability.AvailabilityResult;
 import dev.dimster.availability.ProbeAssignment;
-import dev.dimster.datagen.ResolvedDataset;
+import dev.dimster.datagen.spec.ResolvedDataset;
 import dev.dimster.kafka.KafkaConfig;
 import dev.dimster.engines.correctness.CorrectnessConfig;
 import dev.dimster.engines.correctness.CorrectnessResult;
@@ -59,6 +59,13 @@ public interface Worker extends AutoCloseable {
     }
 
     void pauseProducers() throws IOException;
+
+    /**
+     * Flushes all buffered and in-flight sends on every producer and waits
+     * for them to be acknowledged. When producers are paused, waits first for
+     * producer loops to quiesce so no new sends race with the flush.
+     */
+    default void flushProducers() throws IOException {}
 
     void resumeProducers() throws IOException;
 

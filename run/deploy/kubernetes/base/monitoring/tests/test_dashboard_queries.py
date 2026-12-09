@@ -12,7 +12,11 @@
   are tagged by listener, so queries must exclude CONTROLLER.
 - Broker-measured request timings for Fetch also count the KRaft voters'
   fetches, so the saturation panels use FetchConsumer.
-- Moving rows shifts every later panel, so no two panels may overlap.
+- Moving rows shifts every later panel, so no two panels may overlap (in the
+  broker and client dashboards and in the system ones).
+- node-exporter collects only the vmstat fields its --collector.vmstat.fields
+  regex matches, so a panel on any other node_vmstat_ field charts nothing and
+  the snapshot has no such series.
 
 Run with:  python3 test_dashboard_queries.py
 """
@@ -22,7 +26,13 @@ import os
 import re
 import unittest
 
-DASHBOARDS = os.path.join(os.path.dirname(__file__), '..', 'grafana-dashboards.yaml')
+MONITORING = os.path.join(os.path.dirname(__file__), '..')
+# The ConfigMaps holding the dashboards: broker, clients and Flink; system and containers.
+DASHBOARD_FILES = [os.path.join(MONITORING, f) for f in ('grafana-dashboards.yaml', 'grafana-dashboards-system.yaml')]
+NODE_EXPORTER = os.path.join(MONITORING, 'node-exporter.yaml')
+
+# node-exporter's --collector.vmstat.fields when the flag isn't given (v1.8).
+DEFAULT_VMSTAT_FIELDS = r'^(oom_kill|pgpg|pswp|pg.*fault).*'
 
 # Yammer histograms/timers exported with lifetime _mean and _max.
 YAMMER_HISTOGRAMS = re.compile(
@@ -43,24 +53,33 @@ REQUEST_TIMING = re.compile(r'kafka_network_requestmetrics_\w+?timems_\w+\{[^}]*
 
 
 def dashboards():
-    """{name: parsed dashboard} for the ConfigMap's dashboards: `  name.json: |`
+    """{name: parsed dashboard} for the ConfigMaps' dashboards: `  name.json: |`
     literal blocks indented 4 spaces."""
-    blocks, name, buf = {}, None, []
-    with open(DASHBOARDS) as f:
-        for line in f.read().split('\n'):
-            m = re.match(r'^  ([\w.-]+\.json): \|$', line)
-            if m:
-                if name:
-                    blocks[name] = buf
-                name, buf = m.group(1), []
-            elif name is not None:
-                if line.startswith('    ') or line == '':
-                    buf.append(line[4:])
-                else:
-                    blocks[name], name = buf, None
-    if name:
-        blocks[name] = buf
+    blocks = {}
+    for path in DASHBOARD_FILES:
+        name, buf = None, []
+        with open(path) as f:
+            for line in f.read().split('\n'):
+                m = re.match(r'^  ([\w.-]+\.json): \|$', line)
+                if m:
+                    if name:
+                        blocks[name] = buf
+                    name, buf = m.group(1), []
+                elif name is not None:
+                    if line.startswith('    ') or line == '':
+                        buf.append(line[4:])
+                    else:
+                        blocks[name], name = buf, None
+        if name:
+            blocks[name] = buf
     return {dash: json.loads('\n'.join(lines)) for dash, lines in blocks.items()}
+
+
+def vmstat_fields():
+    """node-exporter's vmstat fields regex, from its DaemonSet's args."""
+    with open(NODE_EXPORTER) as f:
+        m = re.search(r'--collector\.vmstat\.fields=(\S+)', f.read())
+    return re.compile(m.group(1) if m else DEFAULT_VMSTAT_FIELDS)
 
 
 def section_panels(dashboard, row_title):
@@ -137,6 +156,17 @@ class DashboardQueryTests(unittest.TestCase):
         rows = [p['title'] for p in dashboards()['kafka.json']['panels'] if p.get('type') == 'row']
         self.assertEqual(rows.index('Throughput') + 1, rows.index('Broker Saturation'))
         self.assertNotIn('Network & Handler Saturation', rows)
+
+    def test_finds_the_system_dashboard_queries(self):
+        self.assertTrue(any(d == 'system.json' for d, _, _ in self.exprs))
+
+    def test_vmstat_fields_charted_are_collected(self):
+        fields = vmstat_fields()
+        charted = {(d, t, m.group(1)) for d, t, e in self.exprs for m in re.finditer(r'node_vmstat_(\w+)', e)}
+        self.assertTrue(charted)
+        for dash, title, field in charted:
+            with self.subTest(dash=dash, panel=title, field=field):
+                self.assertTrue(fields.match(field), f'node-exporter does not collect vmstat field {field}')
 
     def test_no_overlapping_panels(self):
         for dash, dashboard in dashboards().items():

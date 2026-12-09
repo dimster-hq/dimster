@@ -1,7 +1,8 @@
 package dev.dimster.flink;
 
-import dev.dimster.datagen.ResolvedDataset;
+import dev.dimster.datagen.spec.ResolvedDataset;
 import dev.dimster.kafka.KafkaConfig;
+import dev.dimster.utils.CoordinatorLog;
 import dev.dimster.worker.topology.VirtualTopology;
 
 import org.slf4j.Logger;
@@ -17,7 +18,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Runs the Flink job of a test point with a Flink stage. Engines use it as a
  * helper: {@link #start} after the topics exist and before consumers start,
  * {@link #stop} before the topics are deleted (from
- * {@code BaseEngine.cooldownBetweenTests}), and {@link #cancelLeftovers} at the
+ * {@code BaseEngine.teardownTestPoint}), and {@link #cancelLeftovers} at the
  * start of each test point to clear jobs a crashed run left behind, like
  * leftover topics.
  *
@@ -69,7 +70,7 @@ public class FlinkPipeline {
     public void checkReachable() {
         try {
             var overview = client.overview();
-            log.info("Flink cluster at {}: Flink {}, {} task managers, {}/{} slots available",
+            log.info("    Flink cluster at {}: Flink {}, {} task managers, {}/{} slots available",
                     client.baseUrl(), overview.flinkVersion(), overview.taskManagers(),
                     overview.slotsAvailable(), overview.slotsTotal());
         } catch (IOException e) {
@@ -83,7 +84,7 @@ public class FlinkPipeline {
     public void cancelLeftovers() throws IOException {
         for (var job : client.listJobs()) {
             if (job.name().startsWith(JOB_PREFIX) && !isTerminal(job.state()) && !job.id().equals(jobId)) {
-                log.info("Cancelling leftover Flink job {} ({}, {})", job.name(), job.id(), job.state());
+                log.info("    Cancelling leftover Flink job {} ({}, {})", job.name(), job.id(), job.state());
                 client.cancel(job.id());
                 awaitTerminal(job.id());
             }
@@ -116,13 +117,15 @@ public class FlinkPipeline {
 
         FlinkJobSpec spec = FlinkJobSpec.build(jobName, flink, dataset, topology.pipelineTopics(), groupId,
                 kafkaConfig.commonProperties());
-        log.info("Submitting Flink job {} ({} pipelines, parallelism {}, source {}, sink {}, {})", jobName,
+        long startNanos = System.nanoTime();
+        log.info("    Submitting Flink job {} ({} pipelines, parallelism {}, source {}, sink {}, {})...", jobName,
                 spec.pipelines().size(), flink.parallelism, flink.resolved(flink.sourceParallelism),
                 flink.resolved(flink.sinkParallelism), flink.deliveryGuarantee);
         jobId = client.submit(spec.toBase64());
-        log.info("Flink job {} submitted as {}; waiting for it to be running", jobName, jobId);
+        log.debug("Flink job {} submitted as {}; waiting for it to be running", jobName, jobId);
         awaitRunning();
-        log.info("Flink job {} is running", jobId);
+        long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+        log.info("    Flink job {} running ({})", jobId, CoordinatorLog.formatDuration(elapsedMs));
         return jobId;
     }
 
@@ -189,14 +192,14 @@ public class FlinkPipeline {
         try {
             var state = client.job(id).state();
             if (!isTerminal(state)) {
-                log.info("Cancelling Flink job {}", id);
+                log.info("    Cancelling Flink job {}...", id);
                 client.cancel(id);
                 awaitTerminal(id);
             } else {
-                log.warn("Flink job {} had already ended as {}{}", id, state, exceptionSuffix(id));
+                log.warn("    Flink job {} had already ended as {}{}", id, state, exceptionSuffix(id));
             }
         } catch (IOException e) {
-            log.warn("Could not cancel Flink job {}: {}", id, e.getMessage());
+            log.warn("    Could not cancel Flink job {}: {}", id, e.getMessage());
         }
     }
 

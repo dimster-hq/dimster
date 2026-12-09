@@ -1,10 +1,10 @@
 package dev.dimster.kafka;
 
-import dev.dimster.datagen.RecordFormat;
+import dev.dimster.datagen.RecordValues;
+import dev.dimster.datagen.spec.DatasetFormat;
 import dev.dimster.flink.FlinkEmitTime;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 
-import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.List;
 
@@ -18,21 +18,10 @@ public interface ConsumerCallback {
      *     its message type) in it: RAW unless the test point produces a
      *     generated dataset. The consumer wrapper is given it by the worker.
      */
-    default void messageReceived(byte[] payload, RecordFormat format, String topic,
+    default void messageReceived(Object payload, DatasetFormat format, String topic,
                                  int partition, long publishTimestampMillis,
                                  Instant deliveryTime, Instant processingStartTime) {
-        messageReceived(payload.length, publishTimestampMillis, deliveryTime, processingStartTime);
-    }
-
-    /**
-     * Zero-copy {@link ByteBuffer} overload used by consumer wrappers backed by
-     * {@code ByteBufferDeserializer}. Callers must not mutate buffer cursors.
-     */
-    default void messageReceived(ByteBuffer payload, RecordFormat format, String topic,
-                                 int partition, long publishTimestampMillis,
-                                 Instant deliveryTime, Instant processingStartTime) {
-        messageReceived(payload != null ? payload.remaining() : 0,
-                publishTimestampMillis, deliveryTime, processingStartTime);
+        messageReceived(RecordValues.sizeOf(payload), publishTimestampMillis, deliveryTime, processingStartTime);
     }
 
     /**
@@ -42,15 +31,15 @@ public interface ConsumerCallback {
      * amortize counter updates, phaser barriers, and per-partition lookups per poll batch.
      */
     default void partitionBatchReceived(String topic, int partition,
-                                        List<ConsumerRecord<String, ByteBuffer>> records,
-                                        RecordFormat format, Instant deliveryTime,
+                                        List<ConsumerRecord<String, Object>> records,
+                                        DatasetFormat format, Instant deliveryTime,
                                         boolean checkFlinkEmitTime) {
         for (int i = 0, n = records.size(); i < n; i++) {
-            ConsumerRecord<String, ByteBuffer> record = records.get(i);
+            ConsumerRecord<String, Object> record = records.get(i);
             messageReceived(record.value(), format, topic, partition,
                     record.timestamp(), deliveryTime, deliveryTime);
             if (checkFlinkEmitTime) {
-                FlinkEmitTime.reportBuffer(this, record, format, deliveryTime);
+                FlinkEmitTime.report(this, record, format, deliveryTime);
             }
         }
     }
@@ -62,11 +51,7 @@ public interface ConsumerCallback {
      *
      * @param flinkEmitMicros when the Flink job emitted the record, in epoch microseconds
      */
-    default void flinkRecordReceived(byte[] payload, RecordFormat format, long publishTimestampMillis,
-                                     long flinkEmitMicros, Instant processingStartTime) {}
-
-    /** Zero-copy {@link ByteBuffer} overload of {@link #flinkRecordReceived}. */
-    default void flinkRecordReceived(ByteBuffer payload, RecordFormat format, long publishTimestampMillis,
+    default void flinkRecordReceived(Object payload, DatasetFormat format, long publishTimestampMillis,
                                      long flinkEmitMicros, Instant processingStartTime) {}
 
     void error();

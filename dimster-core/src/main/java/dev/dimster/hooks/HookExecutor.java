@@ -2,6 +2,7 @@ package dev.dimster.hooks;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -16,6 +17,11 @@ public interface HookExecutor {
 
     /** Whether this executor can run the named script. Used to fail fast at workload start. */
     boolean hasScript(String script);
+
+    /** Names of installed hook scripts, for startup logging. */
+    default Set<String> scriptNames() {
+        return Set.of();
+    }
 
     /**
      * Run the hook to completion, killing it after its timeout. Throws

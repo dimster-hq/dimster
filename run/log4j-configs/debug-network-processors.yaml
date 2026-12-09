@@ -1,0 +1,30 @@
+name: debug-network-processors
+
+# Kafka broker log4j properties.
+# Logs which network processor each accepted connection is assigned to, to
+# check how client connections are spread over the network threads. Look for:
+#   Accepted connection from /<client ip>:<port> on /<broker ip>:<port> and
+#   assigned it to processor N
+# and match the client port against the consumer's fetch connection. Volume is
+# a few lines per connection (accept, register, close), so it is safe for long
+# runs.
+properties:
+  log4j.rootLogger: "INFO, stdout, serverFile"
+  log4j.appender.stdout: "org.apache.log4j.ConsoleAppender"
+  log4j.appender.stdout.layout: "org.apache.log4j.PatternLayout"
+  log4j.appender.stdout.layout.ConversionPattern: "[%d] %p %m (%c)%n"
+  log4j.appender.serverFile: "org.apache.log4j.RollingFileAppender"
+  log4j.appender.serverFile.File: "/opt/kafka/logs/server.log"
+  log4j.appender.serverFile.MaxFileSize: "100MB"
+  log4j.appender.serverFile.MaxBackupIndex: "5"
+  log4j.appender.serverFile.layout: "org.apache.log4j.PatternLayout"
+  log4j.appender.serverFile.layout.ConversionPattern: "[%d] %p %m (%c)%n"
+  log4j.logger.kafka: "INFO"
+
+  # Acceptor: "Accepted connection from ... and assigned it to processor N"
+  log4j.logger.kafka.network.DataPlaneAcceptor: "DEBUG"
+
+  # Processor: "Processor N listening to new connection from ..." and
+  # "Closing selector connection <connection id>" (the id ends in
+  # -<processor>-<index>)
+  log4j.logger.kafka.network.Processor: "DEBUG"

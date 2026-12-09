@@ -17,10 +17,10 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import dev.dimster.MessageType;
 import dev.dimster.datagen.DatasetGenerator;
-import dev.dimster.datagen.DatasetResolver;
-import dev.dimster.datagen.DatasetSpec;
-import dev.dimster.datagen.RecordFormat;
-import dev.dimster.datagen.RowGenerator;
+import dev.dimster.datagen.EncodedRecordGenerator;
+import dev.dimster.datagen.spec.DatasetFormat;
+import dev.dimster.datagen.spec.DatasetResolver;
+import dev.dimster.datagen.spec.DatasetSpec;
 import dev.dimster.stats.StatsCollector;
 import dev.dimster.worker.commands.PeriodStats;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -44,7 +44,7 @@ public class ProcessingTimeSimulatorTest {
 
         long publishMs = 1_700_000_000_000L;
         Instant delivery = Instant.ofEpochMilli(publishMs + 50); // 50 ms delivery latency
-        List<ConsumerRecord<String, ByteBuffer>> batch = List.of(
+        List<ConsumerRecord<String, Object>> batch = List.of(
                 rawRecord(0, publishMs, MessageType.NORMAL),
                 rawRecord(1, publishMs, MessageType.PROBE),
                 rawRecord(2, publishMs, MessageType.NORMAL),
@@ -53,11 +53,11 @@ public class ProcessingTimeSimulatorTest {
 
         List<Long> startOffsetsMs = new ArrayList<>();
         long wallStart = System.nanoTime();
-        long sleepMs = sim.processBatch(batch, new AtomicBoolean(false), stats, RecordFormat.RAW, delivery,
+        long sleepMs = sim.processBatch(batch, new AtomicBoolean(false), stats, DatasetFormat.RAW, delivery,
                 (idx, startTime) -> {
                     startOffsetsMs.add(Duration.between(delivery, startTime).toMillis());
                     var r = batch.get(idx);
-                    stats.messageReceived(r.value(), RecordFormat.RAW, "t", 0,
+                    stats.messageReceived(r.value(), DatasetFormat.RAW, "t", 0,
                             r.timestamp(), delivery, startTime);
                 });
         long wallMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - wallStart);
@@ -88,7 +88,7 @@ public class ProcessingTimeSimulatorTest {
         ConsumerCallback cb = procRecordingCallback(recordedProcMicros);
 
         Instant delivery = Instant.ofEpochMilli(1_700_000_000_000L);
-        List<ConsumerRecord<String, ByteBuffer>> batch = List.of(
+        List<ConsumerRecord<String, Object>> batch = List.of(
                 rawRecord(0, 0, MessageType.NORMAL), // w0: 0->10
                 rawRecord(1, 0, MessageType.NORMAL), // w1: 0->10
                 rawRecord(2, 0, MessageType.PROBE),  // w0: 10->10 (0 ms)
@@ -99,7 +99,7 @@ public class ProcessingTimeSimulatorTest {
 
         List<Long> startOffsetsMs = new ArrayList<>();
         long wallStart = System.nanoTime();
-        long sleepMs = sim.processBatch(batch, new AtomicBoolean(false), cb, RecordFormat.RAW, delivery,
+        long sleepMs = sim.processBatch(batch, new AtomicBoolean(false), cb, DatasetFormat.RAW, delivery,
                 (idx, startTime) -> startOffsetsMs.add(Duration.between(delivery, startTime).toMillis()));
         long wallMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - wallStart);
 
@@ -116,7 +116,7 @@ public class ProcessingTimeSimulatorTest {
         ConsumerCallback cb = procRecordingCallback(recordedProcMicros);
 
         Instant delivery = Instant.ofEpochMilli(1_700_000_000_000L);
-        List<ConsumerRecord<String, ByteBuffer>> batch = List.of(
+        List<ConsumerRecord<String, Object>> batch = List.of(
                 rawRecord(0, 0, MessageType.NORMAL),
                 rawRecord(1, 0, MessageType.NORMAL),
                 rawRecord(2, 0, MessageType.NORMAL),
@@ -124,7 +124,7 @@ public class ProcessingTimeSimulatorTest {
 
         List<Long> startOffsetsMs = new ArrayList<>();
         long wallStart = System.nanoTime();
-        long sleepMs = sim.processBatch(batch, new AtomicBoolean(false), cb, RecordFormat.RAW, delivery,
+        long sleepMs = sim.processBatch(batch, new AtomicBoolean(false), cb, DatasetFormat.RAW, delivery,
                 (idx, startTime) -> startOffsetsMs.add(Duration.between(delivery, startTime).toMillis()));
         long wallMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - wallStart);
 
@@ -137,14 +137,14 @@ public class ProcessingTimeSimulatorTest {
 
     @Test
     public void blockingRandomRangeStaysWithinMinMaxAndWorksAcrossAvroAndJsonByteBufferSlices() {
-        for (RecordFormat format : List.of(RecordFormat.AVRO, RecordFormat.JSON)) {
+        for (DatasetFormat format : List.of(DatasetFormat.AVRO, DatasetFormat.JSON)) {
             ProcessingTimeSimulator sim = new ProcessingTimeSimulator(5, 10, 1, false);
             DatasetSpec spec = new DatasetSpec();
             spec.preset = "orders";
             spec.format = format;
-            RowGenerator gen = new DatasetGenerator(DatasetResolver.resolve(spec)).newRowGenerator("p-0", 0);
+            EncodedRecordGenerator gen = new DatasetGenerator(DatasetResolver.resolve(spec)).newEncodedGenerator("p-0", 0);
 
-            List<ConsumerRecord<String, ByteBuffer>> batch = new ArrayList<>();
+            List<ConsumerRecord<String, Object>> batch = new ArrayList<>();
             for (int i = 0; i < 4; i++) {
                 byte[] bytes = gen.next(new byte[]{MessageType.NORMAL});
                 batch.add(slicedRecord(i, 0, bytes));
@@ -170,7 +170,7 @@ public class ProcessingTimeSimulatorTest {
             assertEquals(sleepMs, (long) offsets.get(4));
             // Verify ByteBuffer cursors were not mutated by appliesProcessingTime().
             for (var rec : batch) {
-                assertEquals(5, rec.value().position());
+                assertEquals(5, ((ByteBuffer) rec.value()).position());
             }
         }
     }
@@ -189,7 +189,7 @@ public class ProcessingTimeSimulatorTest {
 
         long wallStart = System.nanoTime();
         long sleepMs = sim.processBatch(List.of(rawRecord(0, 0, MessageType.NORMAL)),
-                closing, procRecordingCallback(recordedProcMicros), RecordFormat.RAW, Instant.now(),
+                closing, procRecordingCallback(recordedProcMicros), DatasetFormat.RAW, Instant.now(),
                 (idx, startTime) -> {});
         stopper.join(1_000);
         long wallMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - wallStart);
@@ -205,16 +205,16 @@ public class ProcessingTimeSimulatorTest {
         // procMs == 0 with empty queue completes immediately.
         ProcessingTimeSimulator zeroSim = new ProcessingTimeSimulator(0, 0, 1, true);
         Instant delivery = Instant.ofEpochMilli(1_700_000_000_000L);
-        var immediate = zeroSim.offerAsync(rawRecord(0, 0, MessageType.NORMAL), delivery, RecordFormat.RAW);
+        var immediate = zeroSim.offerAsync(rawRecord(0, 0, MessageType.NORMAL), delivery, DatasetFormat.RAW);
         assertNotNull(immediate);
         assertEquals(delivery, immediate.simulatedStartTime());
         assertEquals(0, zeroSim.getQueueSize());
 
         // Sequential (parallelism=1), 15 ms per record: 3 records queue and complete sequentially.
         ProcessingTimeSimulator seqSim = new ProcessingTimeSimulator(15, 15, 1, true);
-        assertNull(seqSim.offerAsync(rawRecord(0, 0, MessageType.NORMAL), delivery, RecordFormat.RAW));
-        assertNull(seqSim.offerAsync(rawRecord(1, 0, MessageType.NORMAL), delivery, RecordFormat.RAW));
-        assertNull(seqSim.offerAsync(rawRecord(2, 0, MessageType.NORMAL), delivery, RecordFormat.RAW));
+        assertNull(seqSim.offerAsync(rawRecord(0, 0, MessageType.NORMAL), delivery, DatasetFormat.RAW));
+        assertNull(seqSim.offerAsync(rawRecord(1, 0, MessageType.NORMAL), delivery, DatasetFormat.RAW));
+        assertNull(seqSim.offerAsync(rawRecord(2, 0, MessageType.NORMAL), delivery, DatasetFormat.RAW));
         assertEquals(3, seqSim.getQueueSize());
         assertTrue("records should not drain immediately before deadline", seqSim.drainCompleted().isEmpty());
 
@@ -238,7 +238,7 @@ public class ProcessingTimeSimulatorTest {
         // Full parallel (parallelism=-1): all records start at deliveryTime and complete together.
         ProcessingTimeSimulator parSim = new ProcessingTimeSimulator(15, 15, -1, true);
         for (int i = 0; i < 4; i++) {
-            assertNull(parSim.offerAsync(rawRecord(i, 0, MessageType.NORMAL), delivery, RecordFormat.RAW));
+            assertNull(parSim.offerAsync(rawRecord(i, 0, MessageType.NORMAL), delivery, DatasetFormat.RAW));
         }
         Thread.sleep(30);
         List<ProcessingTimeSimulator.CompletedRecord> parDrained = parSim.drainCompleted();
@@ -248,15 +248,127 @@ public class ProcessingTimeSimulatorTest {
         }
     }
 
+    @Test
+    public void blockingConstrainedParallelismGreaterOrEqualBatchSizeDelegatesToFullParallel() {
+        // 500 workers for a 20-record batch: every record starts at deliveryTime, sleep = 10ms.
+        ProcessingTimeSimulator sim = new ProcessingTimeSimulator(10, 10, 500, false);
+        AtomicLong recordedProcMicros = new AtomicLong(-1);
+        Instant delivery = Instant.ofEpochMilli(1_700_000_000_000L);
+        List<ConsumerRecord<String, Object>> batch = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            batch.add(rawRecord(i, 0, i % 5 == 0 ? MessageType.PROBE : MessageType.NORMAL));
+        }
+
+        List<Long> startOffsetsMs = new ArrayList<>();
+        long sleepMs = sim.processBatch(batch, new AtomicBoolean(false), procRecordingCallback(recordedProcMicros),
+                DatasetFormat.RAW, delivery,
+                (idx, startTime) -> startOffsetsMs.add(Duration.between(delivery, startTime).toMillis()));
+
+        assertEquals(10L, sleepMs);
+        assertEquals(20, startOffsetsMs.size());
+        for (long offset : startOffsetsMs) {
+            assertEquals(0L, offset);
+        }
+        assertTrue(recordedProcMicros.get() >= 5_000);
+    }
+
+    @Test
+    public void blockingConstrainedMinHeapMatchesLinearWorkStealingAndScalesToHighParallelism() {
+        // Verify exact equivalence against a reference linear work-stealing schedule (W=7, B=50).
+        int parallelism = 7;
+        int batchSize = 50;
+        long procMs = 1;
+        ProcessingTimeSimulator sim = new ProcessingTimeSimulator((int) procMs, (int) procMs, parallelism, false);
+        Instant delivery = Instant.ofEpochMilli(1_700_000_000_000L);
+        List<ConsumerRecord<String, Object>> batch = new ArrayList<>(batchSize);
+        for (int i = 0; i < batchSize; i++) {
+            // Mix PROBE (0ms) and NORMAL (1ms) to exercise heap no-op and sift-down paths.
+            batch.add(rawRecord(i, 0, i % 6 == 0 ? MessageType.PROBE : MessageType.NORMAL));
+        }
+
+        List<Long> actualStarts = new ArrayList<>(batchSize);
+        long actualSleep = sim.processBatch(batch, new AtomicBoolean(false), procRecordingCallback(new AtomicLong()),
+                DatasetFormat.RAW, delivery,
+                (idx, startTime) -> actualStarts.add(Duration.between(delivery, startTime).toMillis()));
+
+        // Reference linear-scan oracle
+        long[] workers = new long[parallelism];
+        List<Long> expectedStarts = new ArrayList<>(batchSize);
+        for (int i = 0; i < batchSize; i++) {
+            int minIdx = 0;
+            for (int w = 1; w < parallelism; w++) {
+                if (workers[w] < workers[minIdx]) minIdx = w;
+            }
+            expectedStarts.add(workers[minIdx]);
+            if (i % 6 != 0) {
+                workers[minIdx] += procMs;
+            }
+        }
+        long expectedSleep = 0;
+        for (long t : workers) expectedSleep = Math.max(expectedSleep, t);
+
+        assertEquals(expectedSleep, actualSleep);
+        assertEquals(expectedStarts, actualStarts);
+
+        // Scaling check: W=500, B=5000 with 1ms fixed proc (maxWorkerTime=10ms) should finish fast.
+        ProcessingTimeSimulator largeSim = new ProcessingTimeSimulator(1, 1, 500, false);
+        List<ConsumerRecord<String, Object>> largeBatch = new ArrayList<>(5_000);
+        for (int i = 0; i < 5_000; i++) {
+            largeBatch.add(rawRecord(i, 0, MessageType.NORMAL));
+        }
+        long startNanos = System.nanoTime();
+        long largeSleep = largeSim.processBatch(largeBatch, new AtomicBoolean(false),
+                procRecordingCallback(new AtomicLong()), DatasetFormat.RAW, delivery, (idx, st) -> {});
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+        assertEquals(10L, largeSleep);
+        assertTrue("W=500 B=5000 scheduling took too long: " + elapsedMs + "ms", elapsedMs < 500);
+    }
+
+    @Test
+    public void continuousConstrainedParallelismLoadBalancesAndScalesWithMinHeap() throws Exception {
+        // W=3, 15ms per record, 9 records -> waves of 3 starting at ~0ms, ~15ms, ~30ms.
+        ProcessingTimeSimulator sim = new ProcessingTimeSimulator(15, 15, 3, true);
+        Instant delivery = Instant.ofEpochMilli(1_700_000_000_000L);
+        for (int i = 0; i < 9; i++) {
+            assertNull(sim.offerAsync(rawRecord(i, 0, MessageType.NORMAL), delivery, DatasetFormat.RAW));
+        }
+        List<ProcessingTimeSimulator.CompletedRecord> drained = new ArrayList<>();
+        long deadline = System.currentTimeMillis() + 2_000;
+        while (drained.size() < 9 && System.currentTimeMillis() < deadline) {
+            drained.addAll(sim.drainCompleted());
+            if (drained.size() < 9) Thread.sleep(5);
+        }
+        assertEquals(9, drained.size());
+        long wave0 = 0, wave1 = 0, wave2 = 0;
+        for (var cr : drained) {
+            long startMs = Duration.between(delivery, cr.simulatedStartTime()).toMillis();
+            if (startMs <= 5) wave0++;
+            else if (startMs >= 10 && startMs <= 22) wave1++;
+            else if (startMs >= 25 && startMs <= 38) wave2++;
+        }
+        assertEquals("first 3 records should start at ~0ms", 3L, wave0);
+        assertEquals("next 3 records should start at ~15ms", 3L, wave1);
+        assertEquals("final 3 records should start at ~30ms", 3L, wave2);
+
+        // Scaling check: W=1000 workers x 5000 offered records must be O(N log W), not O(N * W).
+        ProcessingTimeSimulator largeSim = new ProcessingTimeSimulator(1, 5, 1_000, true);
+        long startNanos = System.nanoTime();
+        for (int i = 0; i < 5_000; i++) {
+            largeSim.offerAsync(rawRecord(i, 0, MessageType.NORMAL), delivery, DatasetFormat.RAW);
+        }
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+        assertTrue("W=1000 N=5000 offerAsync took too long: " + elapsedMs + "ms", elapsedMs < 500);
+    }
+
     // ─── Helpers ─────────────────────────────────────────────────────────
 
-    private static ConsumerRecord<String, ByteBuffer> rawRecord(long offset, long timestampMs, byte marker) {
+    private static ConsumerRecord<String, Object> rawRecord(long offset, long timestampMs, byte marker) {
         byte[] payload = new byte[32];
         payload[0] = marker;
         return slicedRecord(offset, timestampMs, payload);
     }
 
-    private static ConsumerRecord<String, ByteBuffer> slicedRecord(long offset, long timestampMs, byte[] payload) {
+    private static ConsumerRecord<String, Object> slicedRecord(long offset, long timestampMs, byte[] payload) {
         byte[] padded = new byte[payload.length + 9];
         System.arraycopy(payload, 0, padded, 5, payload.length);
         ByteBuffer buf = ByteBuffer.wrap(padded, 5, payload.length);

@@ -2,7 +2,6 @@ package dev.dimster.utils;
 
 import dev.dimster.ProducerRateSchedule;
 
-import java.time.Duration;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.locks.LockSupport;
@@ -27,7 +26,10 @@ public final class ScheduledRateLimiter {
     private static final long RATE_RECHECK_NS = TimeUnit.MILLISECONDS.toNanos(100);
 
     private final ProducerRateSchedule schedule;
-    private final Long startEpochMillis;
+    // Immutable precompiled evaluator so acquire() runs in O(log S) with zero allocations.
+    private final ProducerRateSchedule.Compiled compiled;
+    private final boolean hasStartEpochMillis;
+    private final long startEpochMillis;
     private volatile long start = Long.MIN_VALUE;
     private volatile long nextTime = Long.MIN_VALUE;
 
@@ -39,9 +41,10 @@ public final class ScheduledRateLimiter {
         if (schedule == null) {
             throw new IllegalArgumentException("schedule cannot be null");
         }
-        schedule.validate();
+        this.compiled = schedule.compile();
         this.schedule = schedule;
-        this.startEpochMillis = startEpochMillis;
+        this.hasStartEpochMillis = startEpochMillis != null;
+        this.startEpochMillis = startEpochMillis != null ? startEpochMillis : 0L;
     }
 
     public ProducerRateSchedule schedule() {
@@ -66,10 +69,10 @@ public final class ScheduledRateLimiter {
 
             long now = System.nanoTime();
             long base = Math.max(current, now);
-            Duration elapsed = elapsedAt(base, startNanos);
-            double rate = schedule.rateAt(elapsed);
+            double elapsedSeconds = elapsedSecondsAt(base, startNanos);
+            double rate = compiled.rateAtSeconds(elapsedSeconds);
             if (rate <= 0.0) {
-                parkBeforeRecheck(schedule.durationUntilNextPositiveRate(elapsed).toNanos());
+                parkBeforeRecheck(compiled.nanosUntilNextPositiveRate(elapsedSeconds));
                 continue;
             }
             long intervalNs = Math.max(1L, Math.round(ONE_SEC_IN_NS / rate));
@@ -100,12 +103,13 @@ public final class ScheduledRateLimiter {
         return start;
     }
 
-    private Duration elapsedAt(long intendedSendTimeNanos, long localStartNanos) {
-        if (startEpochMillis != null) {
+    private double elapsedSecondsAt(long intendedSendTimeNanos, long localStartNanos) {
+        if (hasStartEpochMillis) {
             long elapsedMillis = System.currentTimeMillis() - startEpochMillis;
-            return Duration.ofMillis(Math.max(0L, elapsedMillis));
+            return elapsedMillis <= 0L ? 0.0 : elapsedMillis / 1_000.0;
         }
-        return Duration.ofNanos(Math.max(0L, intendedSendTimeNanos - localStartNanos));
+        long elapsedNanos = intendedSendTimeNanos - localStartNanos;
+        return elapsedNanos <= 0L ? 0.0 : elapsedNanos / ONE_SEC_IN_NS;
     }
 
     private static void parkBeforeRecheck(long requestedWaitNs) {

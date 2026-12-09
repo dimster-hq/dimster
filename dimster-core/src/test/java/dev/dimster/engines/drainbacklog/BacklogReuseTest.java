@@ -138,6 +138,25 @@ public class BacklogReuseTest {
     }
 
     @Test
+    public void omitting_a_config_key_with_null_matches_never_setting_it() throws Exception {
+        var neverSet = points("""
+                scenarios:
+                  - name: plain
+                """);
+        var omittedViaNull = points("""
+                scenarios:
+                  - name: sweep
+                    kafkaConfig:
+                      topicConfig:
+                        min.compaction.lag.ms: [null, 60000]
+                      producerConfig:
+                        compression.zstd.level: [null, 6]
+                """);
+        assertEquals(BacklogReuse.identity(neverSet.get(0)), BacklogReuse.identity(omittedViaNull.get(0)));
+        assertNotEquals(BacklogReuse.identity(omittedViaNull.get(0)), BacklogReuse.identity(omittedViaNull.get(1)));
+    }
+
+    @Test
     public void identity_ignores_how_clients_reach_the_cluster() throws Exception {
         var plain = points("scenarios:\n  - name: s\n");
         var tls = points("""
@@ -216,6 +235,65 @@ public class BacklogReuseTest {
     }
 
     @Test
+    public void pre_build_settings_do_not_change_identity_or_persistent_prefix() throws Exception {
+        // Both scenario-based and base-only (no scenarios) workloads must keep identical
+        // identities and kept-topic hashes when preBuildBacklogs or its cooldown changes.
+        TestPoint plainScenario = points("scenarios:\n  - name: s\n").get(0);
+        DrainBacklogWorkload preBuildScenarioWl = YAML.readValue(BASE.replace(
+                "reuseBacklog: true",
+                "reuseBacklog: true\n  preBuildBacklogs: true\n  preBuildBacklogCooldownSeconds: 120")
+                + "scenarios:\n  - name: s\n", DrainBacklogWorkload.class);
+        TestPoint preBuildScenario = ScenarioExpander.expand(
+                preBuildScenarioWl.baseWorkload, preBuildScenarioWl.scenarios, null,
+                preBuildScenarioWl.drainBacklogConfig).get(0);
+        assertEquals(BacklogReuse.identity(plainScenario), BacklogReuse.identity(preBuildScenario));
+        assertEquals(persistentPrefix(plainScenario), persistentPrefix(preBuildScenario));
+
+        TestPoint plainBase = points("").get(0);
+        DrainBacklogWorkload preBuildBaseWl = YAML.readValue(BASE.replace(
+                "reuseBacklog: true",
+                "reuseTopic: true\n  preBuildBacklogs: true\n  preBuildBacklogCooldownSeconds: 0"),
+                DrainBacklogWorkload.class);
+        TestPoint preBuildBase = ScenarioExpander.expand(
+                preBuildBaseWl.baseWorkload, preBuildBaseWl.scenarios, null,
+                preBuildBaseWl.drainBacklogConfig).get(0);
+        assertEquals(BacklogReuse.identity(plainBase), BacklogReuse.identity(preBuildBase));
+        assertEquals(persistentPrefix(plainBase), persistentPrefix(preBuildBase));
+    }
+
+    @Test
+    public void pre_build_plan_deduplicates_in_first_appearance_order_and_respects_start_index() {
+        List<String> ids = List.of("A", "B", "A", "C", "B");
+        assertEquals(List.of(
+                new BacklogReuse.PreBuildEntry("A", 0),
+                new BacklogReuse.PreBuildEntry("B", 1),
+                new BacklogReuse.PreBuildEntry("C", 3)),
+                BacklogReuse.preBuildPlan(ids, 0));
+        assertEquals(List.of(
+                new BacklogReuse.PreBuildEntry("A", 2),
+                new BacklogReuse.PreBuildEntry("C", 3),
+                new BacklogReuse.PreBuildEntry("B", 4)),
+                BacklogReuse.preBuildPlan(ids, 2));
+        assertEquals(List.of(), BacklogReuse.preBuildPlan(ids, 5));
+    }
+
+    @Test
+    public void retained_identities_after_handles_single_and_pre_build_modes() {
+        List<String> ids = List.of("A", "B", "A", "A");
+        // Without pre-build: only keep when the immediately following test point matches.
+        assertEquals(Set.of(), BacklogReuse.retainedIdentitiesAfter(ids, 0, false));
+        assertEquals(Set.of(), BacklogReuse.retainedIdentitiesAfter(ids, 1, false));
+        assertEquals(Set.of("A"), BacklogReuse.retainedIdentitiesAfter(ids, 2, false));
+        assertEquals(Set.of(), BacklogReuse.retainedIdentitiesAfter(ids, 3, false));
+
+        // With pre-build: keep every identity still needed by any later test point.
+        assertEquals(Set.of("B", "A"), BacklogReuse.retainedIdentitiesAfter(ids, 0, true));
+        assertEquals(Set.of("A"), BacklogReuse.retainedIdentitiesAfter(ids, 1, true));
+        assertEquals(Set.of("A"), BacklogReuse.retainedIdentitiesAfter(ids, 2, true));
+        assertEquals(Set.of(), BacklogReuse.retainedIdentitiesAfter(ids, 3, true));
+    }
+
+    @Test
     public void reuse_topic_rejects_transactional_producers() throws Exception {
         var pts = points("""
                 scenarios:
@@ -262,7 +340,7 @@ public class BacklogReuseTest {
 
     // ─── Intactness ────────────────────────────────────────────────────
 
-    /** 1,000,000 records over two partitions: up to 500 may be appended (0.05%). */
+    /** 1,000,000 records over two partitions: up to 10,000 may be appended (1%). */
     private static ReusableBacklog backlog() {
         var b = new ReusableBacklog();
         b.topics = List.of("dimster-x-0000");
@@ -310,17 +388,19 @@ public class BacklogReuseTest {
 
     @Test
     public void records_appended_within_the_margin_are_intact() {
-        // e.g. sends still in flight when the build's producers paused
+        // e.g. late arrivals after the backlog was recorded (up to 1%)
         var intact = assertInstanceOf(BacklogReuse.Intact.class,
-                check(AT_START, Map.of(P0, 600_200L, P1, 400_300L)));
-        assertEquals(500, intact.appended());
-        assertEquals(Map.of(P0, 600_200L, P1, 400_300L), intact.endOffsets());
+                check(AT_START, Map.of(P0, 604_000L, P1, 406_000L)));
+        assertEquals(10_000, intact.appended());
+        assertEquals(Map.of(P0, 604_000L, P1, 406_000L), intact.endOffsets());
     }
 
     @Test
     public void records_appended_beyond_the_margin_are_not_intact() {
-        var integrity = check(AT_START, Map.of(P0, 600_200L, P1, 400_301L));
-        assertTrue(reason(integrity).contains("501 records were appended"));
+        var integrity = check(AT_START, Map.of(P0, 604_000L, P1, 406_001L));
+        String why = reason(integrity);
+        assertTrue(why, why.contains("10001 records were appended"));
+        assertTrue(why, why.contains("10000 allowed (1% of its 1000000 records)"));
     }
 
     @Test

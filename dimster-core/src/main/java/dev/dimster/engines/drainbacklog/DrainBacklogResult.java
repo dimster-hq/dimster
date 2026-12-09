@@ -2,6 +2,7 @@ package dev.dimster.engines.drainbacklog;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import com.fasterxml.jackson.annotation.JsonPropertyOrder;
 
@@ -25,6 +26,12 @@ public class DrainBacklogResult {
      */
     @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
     public ReusableBacklog reusableBacklog;
+    /**
+     * With preBuildBacklogs, the pre-built backlogs still needed by remaining test points,
+     * keyed by build identity. Only present in the in-progress result for resume.
+     */
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_EMPTY)
+    public Map<String, ReusableBacklog> preBuiltBacklogs;
 
     @JsonPropertyOrder({"name", "beginTime", "endTime", "tests"})
     public static class ScenarioResult {
@@ -52,7 +59,8 @@ public class DrainBacklogResult {
     @JsonPropertyOrder({"backlogSizeGB", "backlogSizeBytes", "backlogMessages",
             "buildRate", "buildDurationMs", "reusedBacklogFrom", "drainedByWarmUp", "reusedTopic", "backlogTopics",
             "drainStartTime", "drainEndTime",
-            "drainDurationMs", "drainTimeoutMinutes", "backlogProducerRate", "sampleRateMillis",
+            "drainDurationMs", "endedBy", "drainTimeoutMinutes", "drainIdleSeconds", "backlogProducerRate",
+            "sampleRateMillis",
             "backlogMessagesOverTime", "backlogBytesOverTime"})
     public static class DrainData {
         /** Target backlog size from config (GB). Supports fractions, e.g. 0.05 = 50MB. */
@@ -95,8 +103,18 @@ public class DrainBacklogResult {
         public String drainStartTime;
         public String drainEndTime;
         public long drainDurationMs;
+        /**
+         * What ended the drain: all records received (RECORDS), drainIdleSeconds
+         * without a message (IDLE, ending at the last one received) or
+         * drainTimeoutMinutes (TIMEOUT, not drained). Null in results written
+         * before it was recorded; on a merged repeat, the worst of its runs.
+         */
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        public DrainCompletion.EndedBy endedBy;
         /** Max drain duration from config (minutes). 0 means no limit. */
         public int drainTimeoutMinutes;
+        /** Seconds without a message that end the drain, from config. 0 means off. */
+        public int drainIdleSeconds;
         public int backlogProducerRate;
         /** Stats sampling interval from config (milliseconds). */
         public int sampleRateMillis;

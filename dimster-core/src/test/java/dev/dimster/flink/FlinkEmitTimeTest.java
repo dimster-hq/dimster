@@ -1,6 +1,6 @@
 package dev.dimster.flink;
 
-import dev.dimster.datagen.RecordFormat;
+import dev.dimster.datagen.spec.DatasetFormat;
 import dev.dimster.kafka.ConsumerCallback;
 
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -45,24 +45,24 @@ public class FlinkEmitTimeTest {
             public void error() {}
 
             @Override
-            public void flinkRecordReceived(byte[] payload, RecordFormat format, long publishMillis,
+            public void flinkRecordReceived(Object payload, DatasetFormat format, long publishMillis,
                                             long emitMicros, Instant start) {
                 reported.add(new long[]{publishMillis, emitMicros});
             }
         };
         Instant now = Instant.now();
-        FlinkEmitTime.report(callback, record(new RecordHeaders()), RecordFormat.RAW, now);
+        FlinkEmitTime.report(callback, record(new RecordHeaders()), DatasetFormat.RAW, now);
         assertTrue(reported.isEmpty());
 
         var headers = new RecordHeaders();
         headers.add(FlinkEmitTime.HEADER, ByteBuffer.allocate(8).putLong(EMIT_MICROS).array());
-        FlinkEmitTime.report(callback, record(headers), RecordFormat.RAW, now);
+        FlinkEmitTime.report(callback, record(headers), DatasetFormat.RAW, now);
         assertEquals(1, reported.size());
         assertEquals(1_700_000_000_000L, reported.get(0)[0]);
         assertEquals(EMIT_MICROS, reported.get(0)[1]);
     }
 
-    private static ConsumerRecord<String, byte[]> record(RecordHeaders headers) {
+    private static ConsumerRecord<String, Object> record(RecordHeaders headers) {
         return new ConsumerRecord<>("t-out", 0, 0, 1_700_000_000_000L,
                 org.apache.kafka.common.record.TimestampType.CREATE_TIME, 0, 1, null, new byte[]{0},
                 headers, java.util.Optional.empty());

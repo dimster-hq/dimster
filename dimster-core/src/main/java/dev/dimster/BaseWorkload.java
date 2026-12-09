@@ -1,8 +1,8 @@
 package dev.dimster;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import dev.dimster.datagen.spec.DatasetSpec;
 
-import dev.dimster.datagen.DatasetSpec;
 import dev.dimster.flink.FlinkSpec;
 import dev.dimster.kafka.KafkaConfig;
 import dev.dimster.utils.distributor.MessageDistributorType;

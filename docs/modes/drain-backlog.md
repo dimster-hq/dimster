@@ -12,11 +12,13 @@ dimster drain-backlog <env> -k <kafka-config> -w <workload> [-s <system>]
 - `-w` / `--workload` -- Path to drain-backlog workload YAML.
 - `-s` / `--system` -- Label for the system under test.
 
+Worker assignment (`mixed` vs. `separated`, producer/consumer ratio or explicit counts) is configured on the environment under `workers.assignment` in `dimster-config.yaml`. See the [dimster-config.yaml reference](../reference/dimster-config.md#workersassignment).
+
 ## Phases
 
 ### Phase 1 -- Build
 
-Producers write messages until the accumulated backlog reaches `backlogSizeGB`. The producer rate during this phase is controlled by `buildRate` (-1 means use the workload's `producerRate`). Consumers are not started during this phase.
+Producers write messages until the accumulated backlog reaches `backlogMessages` (when set) or `backlogSizeGB`. Both targets are counted across consumer groups (messages sent × consumer groups, and × `messageSize` for `backlogSizeGB`). The producer rate during this phase is controlled by `buildRate` (-1 means use the workload's `producerRate`). Consumers are not started during this phase.
 
 ### Phase 2 -- Drain
 
@@ -29,20 +31,47 @@ Stats are collected at `sampleRateMillis` intervals throughout the drain phase, 
 
 ### With a Flink SQL stage
 
-With a `baseWorkload.flink` block, the backlog builds on the input topics with no Flink job running. At the drain phase the consumers start on the output topics, then the Flink job starts, and the drain time is measured from when the job runs: it covers Flink processing the backlog plus the consumers reading its output. The drain counts one output record per input record, so the query must not filter; a filter keeps the drain going until `drainTimeoutMinutes`. See [Flink SQL Stage](../concepts/flink.md#drain-backlog-mode).
+With a `baseWorkload.flink` block, the backlog builds on the input topics with no Flink job running. At the drain phase the consumers start on the output topics, then the Flink job starts, and the drain time is measured from when the job runs: it covers Flink processing the backlog plus the consumers reading its output. The drain counts one output record per input record, so a filtering query needs `drainIdleSeconds` (see [Filtered drains](#filtered-drains)). See [Flink SQL Stage](../concepts/flink.md#drain-backlog-mode).
+
+### Filtered drains
+
+A drain normally ends when the consumers have received one record per record sent, per consumer group. A filter (such as a Flink query's `WHERE` clause) means the consumers receive fewer than that, so the drain never reaches the count and runs until `drainTimeoutMinutes`.
+
+Set `drainIdleSeconds` for these drains. The drain then also ends once no message has reached the consumers for that many seconds. Its end is dated back to the last message received (to within the 500 ms the engine polls at), so the idle wait isn't part of the drain time. Drains still end on the count when they reach it, so the setting does nothing to an unfiltered drain.
+
+Things to know:
+
+- **The drain time runs to the last record that passed the filter.** If the filter drops the end of the input, the time spent reading past it isn't counted. Without Flink, the drain also starts at the first record received, so a filtered-out start of the input isn't counted either. This matters most for clustered data (for example `bucket < N` on a field written in runs), where whole stretches of the input match nothing.
+- **Set it above the longest quiet gap the drain can have:** a run of filtered-out records, a Flink restart or checkpoint stall, a consumer rebalance. A gap longer than `drainIdleSeconds` ends the drain early. The engine warns when a Flink job restarted during a drain that ended this way.
+- **Every drain waits that long after its last message** before the next step, outside the measured time.
+- **It requires paused producers** (`backlogProducerRate: 0`). With producers running, messages keep arriving and the drain never goes idle.
+- **A drain where no message arrives at all** ends after `drainIdleSeconds` with a duration of 0, and a warning in the log.
+
+While such a drain runs, the period log's `backlog` column (sent minus received) counts the filtered-out records too, so it doesn't reach 0. Results record how each drain ended in `drain.endedBy`: `RECORDS`, `IDLE` or `TIMEOUT`. The drain table marks idle and timed-out drains.
+
+```yaml
+drainBacklogConfig:
+  backlogSizeGB: 10
+  drainIdleSeconds: 30     # end 30s after the last message
+  drainTimeoutMinutes: 30  # still a bound in case the drain stalls
+```
 
 ## drainBacklogConfig Fields
 
 | Field | Default | Description                                                               |
 |-------|---------|---------------------------------------------------------------------------|
-| `backlogSizeGB` | 1       | Size of backlog to build (GB)                                             |
+| `backlogSizeGB` | 1       | Size of backlog to build (GB). Ignored when `backlogMessages > 0`.        |
+| `backlogMessages` | 0     | Target backlog size in messages (summed across consumer groups). When `> 0`, takes precedence over `backlogSizeGB`. Useful for exact row-count parity across systems or formats. |
 | `buildRate` | -1      | Producer rate while building backlog (-1 = use workload's `producerRate`) |
 | `backlogProducerRate` | 0       | Producer rate during drain (0 = pause producers)                          |
 | `sampleRateMillis` | 10000   | Stats sampling interval in milliseconds                                   |
 | `drainTimeoutMinutes` | 0       | Bound the time the test will run (0 unlimited)                            |
+| `drainIdleSeconds` | 0       | Also end the drain after this many seconds without a message, at the last message received (0 off). For filtered drains; requires `backlogProducerRate: 0`. See [Filtered drains](#filtered-drains). |
 | `warmup` | false   | Run the workload's first test point once before it, unrecorded; see [Warm-up](#warm-up). Workload-level only: not settable in scenarios. |
 | `reuseBacklog` | false   | Drain one backlog in several test points; see [Reusing a backlog](#reusing-a-backlog). Not sweepable. |
 | `reuseTopic` | false   | Keep backlogs on the cluster and drain them in any later test point, workload or run with the same build settings; see [Keeping backlogs across workloads and runs](#keeping-backlogs-across-workloads-and-runs). Not sweepable. |
+| `preBuildBacklogs` | false | Build every distinct backlog the workload needs upfront before any warm-up or test point runs; requires `reuseBacklog` or `reuseTopic`. See [Pre-building backlogs](#pre-building-backlogs). Not sweepable. |
+| `preBuildBacklogCooldownSeconds` | 60 | Seconds to wait after pre-building backlogs before starting warm-up or test points (0 disables). Skipped when no backlog was built. Not sweepable. |
 | `settleTimeoutMinutes` | 10      | How long to wait for every partition to have a full ISR and its preferred leader before a drain that follows a `beforeDrain` hook or reuses a backlog. Not sweepable. |
 
 ## Workload Example
@@ -141,10 +170,10 @@ Building a large backlog can take far longer than draining it, and many sweeps o
   - `classicConsumerConfig`
   - `shareConsumerConfig`
 - the Flink stage (`flink`)
-- `drainTimeoutMinutes` and `sampleRateMillis`
+- `drainTimeoutMinutes`, `drainIdleSeconds` and `sampleRateMillis`
 - scenario labels and repeats
 
-Any other difference means the backlog is rebuilt. That covers topics, partitions, message size, dataset, producers, `producerConfig`, topic config, replication factor, `backlogSizeGB`, `buildRate` and `consumerGroupsPerTopic`. Those settings shape what is on disk, so changing them is a different backlog.
+Any other difference means the backlog is rebuilt. That covers topics, partitions, message size, dataset, producers, `producerConfig`, topic config, replication factor, `backlogSizeGB`, `backlogMessages`, `buildRate` and `consumerGroupsPerTopic`. Those settings shape what is on disk, so changing them is a different backlog.
 
 ```yaml
 name: reuse across consumer counts
@@ -182,7 +211,7 @@ Each build is reported once, on the backlog's first recorded drain:
 
 Topics of a reusable backlog are created with unlimited retention (`retention.ms` and `retention.bytes` of -1), so a broker's retention cannot shrink them between drains.
 
-Before reusing, the coordinator checks that the backlog is intact: its topics exist, nothing was deleted from the start of a partition, no partition ends before its recorded end, and at most 0.05% more records were appended. Sends still in flight when the build's producers pause can land after the backlog is recorded, so a few appended records are expected; the drain then counts them as part of the backlog. Otherwise it rebuilds, again outside the test point. If the check fails right before a test point drains, after its `beforeTestPoint` hooks, the workload fails. The same check lets `dimster resume` carry on with a backlog from before the interruption.
+Before reusing, the coordinator checks that the backlog is intact: its topics exist, nothing was deleted from the start of a partition, no partition ends before its recorded end, and at most 1% more records were appended (the build flushes and closes its producers and waits for topic end offsets to settle before recording, and any small late arrival within 1% is counted as part of the backlog). Otherwise it rebuilds, again outside the test point. If the check fails right before a test point drains, after its `beforeTestPoint` hooks, the workload fails. The same check lets `dimster resume` carry on with a backlog from before the interruption.
 
 ### Requirements
 
@@ -252,7 +281,7 @@ Everything described under [Reusing a backlog](#reusing-a-backlog) applies too:
 Before building a backlog, the coordinator looks for its kept topics:
 
 - **None exist**: it builds the backlog into them.
-- **They hold a complete backlog**: all topics exist with the right partition count, nothing was deleted from the start of a partition, and they hold at least the records a build of `backlogSizeGB` produces. It drains them without building. The result reports `reusedTopic: true` and `buildDurationMs: 0`.
+- **They hold a complete backlog**: all topics exist with the right partition count, nothing was deleted from the start of a partition, and they hold at least the records a build of `backlogMessages` or `backlogSizeGB` produces. It drains them without building. The result reports `reusedTopic: true` and `buildDurationMs: 0`.
 - **Otherwise**, most often a build that was interrupted (`dimster stop`, a failure): it logs why, deletes those topics and builds them again.
 
 **Dimster never deletes kept topics otherwise**, not at the end of a test point, a workload or a run, and test-topic cleanup doesn't match their prefix. They take disk space until you delete them. Every result lists a test point's kept topics in `backlogTopics`. To delete all of them:
@@ -269,11 +298,34 @@ Kept topics survive a `dimster deploy` that only restarts Kafka, such as a new b
 
 Broker config isn't part of the build settings, so a kept backlog is drained whatever the brokers' config is. That is what a comparison of broker read paths needs. Keeping broker defaults that shape the data on disk consistent is up to you: a backlog built under one broker-level `compression.type` or `log.segment.bytes` is drained as-is under another.
 
+## Pre-building backlogs
+
+With `reuseBacklog` or `reuseTopic` alone, each distinct backlog is built right before the first test point that needs it, inside that scenario's time window. Broker and worker CPU or disk activity from the build can therefore appear right before the first drain in Prometheus and bleed into its rolling-rate metrics, while later drains of the same backlog have no preceding build.
+
+With `preBuildBacklogs: true` (requires `reuseBacklog: true` or `reuseTopic: true`), the coordinator ensures every distinct backlog needed by the workload upfront, in first-appearance order, before any warm-up or test point begins and outside every scenario's time window. Once all builds finish, it waits `preBuildBacklogCooldownSeconds` (default `60`; `0` disables) so broker and worker activity from building settles before measurements begin. If zero backlogs had to be built — for example, every kept topic already existed on the cluster under `reuseTopic`, or every remaining backlog survived intact across `dimster resume` — the cooldown is skipped.
+
+```yaml
+drainBacklogConfig:
+  backlogSizeGB: 20
+  buildRate: 200000
+  reuseBacklog: true
+  preBuildBacklogs: true
+  preBuildBacklogCooldownSeconds: 60
+  warmup: true
+```
+
+Things to know:
+
+- **Disk space with `reuseBacklog`**: every distinct backlog in the workload lives on the cluster at the same time until its last test point finishes (which also lets non-adjacent test points share a backlog). Each backlog's topics are deleted right after the last test point that uses it. Size broker storage for all distinct backlogs simultaneously. With `reuseTopic`, kept topics remain on the cluster as usual.
+- **Warm-up**: `warmup: true` runs after the pre-build phase and its cooldown, draining the first test point's already pre-built backlog without deleting any other pre-built backlogs.
+- **Resume**: `dimster resume` carries remaining pre-built backlogs forward in the in-progress checkpoint and only rebuilds (and runs the cooldown for) backlogs that are missing or no longer intact.
+- **Hash compatibility**: neither `preBuildBacklogs` nor `preBuildBacklogCooldownSeconds` affects a backlog's build identity or its `reuseTopic` topic names.
+
 ## Results
 
 The output includes:
 
-- **Time to drain** -- Total elapsed time to consume the backlog.
+- **Time to drain** -- Total elapsed time to consume the backlog, and what ended the drain (`endedBy`: `RECORDS`, `IDLE` or `TIMEOUT`).
 - **Consumer throughput** -- Messages/sec and MB/s during the drain phase.
 - **Drain rate over time** -- Time series showing how consumer throughput varies as the backlog shrinks.
 - **Disk reads** -- Bytes read from disk during the drain, and as a share of the bytes drained, in the charts (measured by the end-of-run metrics export).

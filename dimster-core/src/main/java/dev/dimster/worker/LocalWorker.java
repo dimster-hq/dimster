@@ -2,7 +2,6 @@ package dev.dimster.worker;
 
 import java.io.File;
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -32,10 +31,11 @@ import dev.dimster.availability.AvailabilityRecorder;
 import dev.dimster.availability.AvailabilityResult;
 import dev.dimster.availability.ProbeAssignment;
 import dev.dimster.datagen.DatasetGenerator;
-import dev.dimster.datagen.RecordFormat;
+import dev.dimster.datagen.RecordGenerator;
 import dev.dimster.datagen.RecordPrinter;
-import dev.dimster.datagen.ResolvedDataset;
-import dev.dimster.datagen.RowGenerator;
+import dev.dimster.datagen.RecordValues;
+import dev.dimster.datagen.spec.DatasetFormat;
+import dev.dimster.datagen.spec.ResolvedDataset;
 import dev.dimster.engines.correctness.CorrectnessConfig;
 import dev.dimster.engines.correctness.CorrectnessPayload;
 import dev.dimster.engines.correctness.CorrectnessResult;
@@ -51,22 +51,25 @@ import dev.dimster.kafka.KafkaMetricsSource;
 import dev.dimster.kafka.KafkaProducerWrapper;
 import dev.dimster.kafka.KafkaShareConsumerWrapper;
 import dev.dimster.kafka.NoOpDeserializer;
+import dev.dimster.kafka.serde.DatasetSerde;
 import dev.dimster.metrics.PrometheusEndpoint;
 import dev.dimster.metrics.ShareGroupLagMonitor;
 import dev.dimster.stats.StatsCollector;
+import dev.dimster.kafka.serde.DatasetDeserializer;
 
 import dev.dimster.utils.HostUtil;
 import dev.dimster.utils.ScheduledRateLimiter;
 import dev.dimster.utils.UniformRateLimiter;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.ByteBufferDeserializer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import dev.dimster.utils.Timer;
-import dev.dimster.utils.distributor.KeyColumnDistributor;
 import dev.dimster.utils.distributor.MessageDistributor;
 import dev.dimster.worker.commands.ClientHealth;
 import dev.dimster.worker.commands.ClientStatus;
@@ -77,8 +80,12 @@ import dev.dimster.worker.commands.ProducerWorkAssignment;
 import dev.dimster.worker.topology.ConsumerSet;
 import dev.dimster.worker.topology.VirtualConsumer;
 import dev.dimster.worker.topology.VirtualProducer;
+import dev.dimster.utils.distributor.KeyFieldDistributor;
 
 public class LocalWorker implements Worker {
+
+    private static final long SEND_STOPPED = Long.MIN_VALUE;
+    private static final long SEND_PAUSED = Long.MIN_VALUE + 1;
 
     private KafkaConfig kafkaConfig = null;
 
@@ -141,10 +148,13 @@ public class LocalWorker implements Worker {
     // modify thread. Restart/remove waits on these tasks before closing the
     // wrappers so a rate-limited producer cannot wake up and send after close().
     private final ConcurrentHashMap<String, Future<?>> producerTasks = new ConcurrentHashMap<>();
-    // The thread map lets removeProducers wake a task that is parked in the
-    // rate limiter. Generations prevent a late failure from an old task from
-    // being reported against the replacement producer with the same name.
+    // Lets removeProducers, pauseProducers and stopAll wake parked producer tasks.
+    // Generations prevent a late failure from an old task from being reported
+    // against the replacement producer with the same name.
     private final ConcurrentHashMap<String, Thread> producerThreads = new ConcurrentHashMap<>();
+    // Producer tasks currently parked in the paused loop; checked by
+    // flushProducers() so flushes never race with an in-progress sendAsync().
+    private final Set<String> pausedProducers = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<String, Long> activeProducerGenerations = new ConcurrentHashMap<>();
     private final AtomicLong producerGenerationCounter = new AtomicLong(0);
     // Per-startLoad producer-id counter. Each runProducer task gets a unique
@@ -185,7 +195,7 @@ public class LocalWorker implements Worker {
     // Layout of the record values consumers receive: RAW for the payload
     // pool, else the dataset's format. Set by setDataset before consumers
     // are created, and given to each consumer wrapper.
-    private volatile RecordFormat recordFormat = RecordFormat.RAW;
+    private volatile DatasetFormat recordFormat = DatasetFormat.RAW;
 
     // Consumer set kept for the recreation loop: when a consumer fails we re-instantiate
     // it from its VirtualConsumer entry (preserving its name, group, and static partitions).
@@ -227,6 +237,7 @@ public class LocalWorker implements Worker {
 
         var producerProps = kafkaConfig.producerProperties();
         printProperties("Producer", producerProps);
+        producerProps = withDatasetSerde(producerProps, true);
 
         boolean transactional = kafkaConfig.transactionsEnabled();
         // Hostname is shared with PrometheusEndpoint's host="..." label so that
@@ -244,7 +255,7 @@ public class LocalWorker implements Worker {
                     : producerProps;
             // Concrete kafka-clients producer is built by the SPI factory bound at startup
             // (KafkaSpi.factory() does the ServiceLoader lookup once and caches it).
-            var kafkaProducer = KafkaSpi.factory().<String, byte[]>newProducer(perProducerProps);
+            var kafkaProducer = KafkaSpi.factory().<String, Object>newProducer(perProducerProps);
             var wrapper = new KafkaProducerWrapper(kafkaProducer, vp.topic(), vp.name(),
                     vp.producerIdx(), vp.pinnedPartitions(), transactional);
             initTransactionsTimed(wrapper, perProducerProps);
@@ -346,6 +357,30 @@ public class LocalWorker implements Worker {
         metricsEndpoint.setKafkaMetricsSources(sources);
     }
 
+    /**
+     * A copy of {@code base} with what the current dataset's format needs.
+     * Consumers of AVRO and JSON datasets that decode
+     * ({@link DatasetSerde#DECODE_CONFIG}) get the {@link DatasetDeserializer}
+     * and the dataset, unless they read a Flink job's output, whose records
+     * have the SQL's schema rather than the dataset's: those only read the
+     * header. Everything else keeps the byte-array serde.
+     */
+    private Properties withDatasetSerde(Properties base, boolean producer) {
+        Properties props = new Properties();
+        props.putAll(base);
+        DatasetGenerator generator = datasetGenerator;
+        if (generator == null) {
+            return props;
+        }
+        ResolvedDataset dataset = generator.dataset();
+        if (!producer && (dataset.format() == DatasetFormat.AVRO || dataset.format() == DatasetFormat.JSON)
+                && DatasetSerde.decode(base) && !consumedThroughFlink) {
+            props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, DatasetDeserializer.class.getName());
+            props.put(DatasetSerde.DATASET_CONFIG, dataset);
+        }
+        return props;
+    }
+
     private void printProperties(String who, Properties props) {
         var output = props.entrySet().stream()
                 .map(e -> e.getKey() + "=" + e.getValue())
@@ -392,6 +427,7 @@ public class LocalWorker implements Worker {
         this.producerStopFlags.clear();
         this.producerTasks.clear();
         this.producerThreads.clear();
+        this.pausedProducers.clear();
 
         for (KafkaProducerWrapper producer : producers) {
             int producerId = producerIdCounter.getAndIncrement();
@@ -410,7 +446,7 @@ public class LocalWorker implements Worker {
         // (see BaseEngine.run), so there is no race with the per-producer
         // runProducer threads that drive the actual workload.
         producers.forEach(producer -> {
-            byte[] probePayload = dataset.newRowGenerator(producer.clientName(), producer.producerIdx())
+            Object probePayload = dataset.newRecordGenerator(producer.clientName(), producer.producerIdx())
                     .next(PROBE_HEADER);
             if (producer.isTransactional()) {
                 producer.beginTransaction();
@@ -443,9 +479,9 @@ public class LocalWorker implements Worker {
                         k -> new java.util.concurrent.atomic.AtomicLong(0))
                 : null;
 
-        // Every record is a generated row; KEY_COLUMN takes the key from it.
-        RowGenerator rowGen = requireDataset().newRowGenerator(producer.clientName(), producer.producerIdx());
-        boolean keyFromRow = messageDistributor instanceof KeyColumnDistributor;
+        // Every record is a generated row; KEY_FIELD takes the key from it.
+        RecordGenerator rowGen = requireDataset().newRecordGenerator(producer.clientName(), producer.producerIdx());
+        boolean keyFromRow = messageDistributor instanceof KeyFieldDistributor;
 
         // Transaction state: when transactional, group sends into batches and
         // call commitTransaction when EITHER trigger fires (OR semantics):
@@ -477,13 +513,24 @@ public class LocalWorker implements Worker {
             while (!testCompleted && !stopped.get()) {
                 if (producersPaused) {
                     // Don't leave a half-open transaction parked indefinitely:
-                    // close it out (commit or abort) before sleeping.
+                    // close it out (commit or abort) before marking this task
+                    // paused so flushProducers() sees a quiescent producer.
                     if (transactional && inTxn) {
                         finishTransaction(producer);
                         inTxn = false;
                         sentInTxn = 0;
                     }
-                    try { Thread.sleep(100); } catch (InterruptedException e) { return; }
+                    pausedProducers.add(producerName);
+                    try {
+                        while (producersPaused && !testCompleted && !stopped.get()) {
+                            if (Thread.currentThread().isInterrupted()) {
+                                return;
+                            }
+                            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(100));
+                        }
+                    } finally {
+                        pausedProducers.remove(producerName);
+                    }
                     continue;
                 }
 
@@ -497,14 +544,17 @@ public class LocalWorker implements Worker {
                     seq = -1;
                     header = NORMAL_HEADER;
                 }
-                byte[] payloadData = rowGen.next(header);
+                Object payloadData = rowGen.next(header);
 
                 ScheduledRateLimiter schedule = scheduledRateLimiter;
                 final long intendedSendTime = schedule != null ? schedule.acquire() : rateLimiter.acquire();
 
                 final long sendTime = awaitSendTimeOrProducerStopped(intendedSendTime, stopped);
-                if (sendTime == Long.MIN_VALUE) {
+                if (sendTime == SEND_STOPPED) {
                     break;
+                }
+                if (sendTime == SEND_PAUSED) {
+                    continue;
                 }
 
                 // Record publish delay before sendAsync(), else a period of unavailability
@@ -523,13 +573,13 @@ public class LocalWorker implements Worker {
                 }
 
                 // The record key is either generated from the MessageDistributor itself,
-                // or from the row itself. When MessageDistributor is KEY_COLUMN the key
-                // is taken from the key column of the row, else it is generated by
-                // the non-KEY_COLUMN MessageDistributor to satisfy the specified distribution.
+                // or from the row itself. When MessageDistributor is KEY_FIELD the key
+                // is taken from the key field of the row, else it is generated by
+                // the non-KEY_FIELD MessageDistributor to satisfy the specified distribution.
                 MessageDistributor.Target target = messageDistributor.next();
                 String key = keyFromRow ? rowGen.key() : target.key();
 
-                final int pSize = payloadData.length;
+                final int pSize = RecordValues.sizeOf(payloadData);
                 final boolean print = printMessages;
                 if (!print && checker == null) {
                     // Hot path: direct Kafka Callback avoids allocating a 3-stage
@@ -596,6 +646,9 @@ public class LocalWorker implements Worker {
      */
     private void submitProducerTask(KafkaProducerWrapper producer, MessageDistributor messageDistributor,
                                     int producerId) {
+        // Initialize the stop flag synchronously before submission so removeProducers()
+        // can look it up via get() without risking a race or creating orphan flags.
+        stopFlagFor(producer.clientName()).set(false);
         long generation = activeProducerGenerations.computeIfAbsent(producer.clientName(),
                 name -> producerGenerationCounter.incrementAndGet());
         Future<?> task = executor.submit(() -> runProducer(
@@ -624,19 +677,27 @@ public class LocalWorker implements Worker {
 
     /**
      * Sleep until the shared rate limiter's next send time, returning the
-     * {@code System.nanoTime()} observed on exit (saving a redundant clock read)
-     * or {@link Long#MIN_VALUE} if the producer was stopped.
+     * {@code System.nanoTime()} observed on exit (saving a redundant clock read),
+     * {@link #SEND_STOPPED} if the producer was stopped, or {@link #SEND_PAUSED}
+     * if producers were paused. Callers unpark producer threads after flipping
+     * those flags so parked tasks leave promptly instead of waking later to send.
      */
     private long awaitSendTimeOrProducerStopped(long intendedTime, AtomicBoolean stopped) {
         long now;
         long sleepNs;
         while ((sleepNs = intendedTime - (now = System.nanoTime())) > 0) {
             if (testCompleted || stopped.get()) {
-                return Long.MIN_VALUE;
+                return SEND_STOPPED;
+            }
+            if (producersPaused) {
+                return SEND_PAUSED;
             }
             LockSupport.parkNanos(sleepNs);
         }
-        return (testCompleted || stopped.get()) ? Long.MIN_VALUE : now;
+        if (testCompleted || stopped.get()) {
+            return SEND_STOPPED;
+        }
+        return producersPaused ? SEND_PAUSED : now;
     }
 
     private AtomicBoolean stopFlagFor(String producerName) {
@@ -799,13 +860,81 @@ public class LocalWorker implements Worker {
     @Override
     public void pauseProducers() throws IOException {
         producersPaused = true;
+        unparkAllProducers();
         log.info("Pausing producers");
+    }
+
+    @Override
+    public void flushProducers() throws IOException {
+        if (producersPaused) {
+            waitForProducersPaused();
+        }
+        List<KafkaProducerWrapper> producerSnapshot;
+        synchronized (this) {
+            producerSnapshot = List.copyOf(producers);
+        }
+        flushInParallel(producerSnapshot);
     }
 
     @Override
     public void resumeProducers() throws IOException {
         producersPaused = false;
+        unparkAllProducers();
         log.info("Resuming producers");
+    }
+
+    private void unparkAllProducers() {
+        for (Thread thread : producerThreads.values()) {
+            LockSupport.unpark(thread);
+        }
+    }
+
+    /**
+     * Waits for every active producer task to park in its paused loop (or exit)
+     * before flushing, so no thread can submit new sends during or after the flush.
+     */
+    private void waitForProducersPaused() {
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (producersPaused && !testCompleted) {
+            boolean allQuiescent = true;
+            for (var entry : producerTasks.entrySet()) {
+                if (!entry.getValue().isDone() && !pausedProducers.contains(entry.getKey())) {
+                    allQuiescent = false;
+                    break;
+                }
+            }
+            if (allQuiescent) {
+                return;
+            }
+            if (System.nanoTime() >= deadlineNanos) {
+                log.warn("Timed out waiting for all producer tasks to pause before flush");
+                return;
+            }
+            unparkAllProducers();
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+        }
+    }
+
+    private void flushInParallel(List<KafkaProducerWrapper> toFlush) {
+        if (toFlush.isEmpty()) return;
+
+        log.info("Flushing {} producers in parallel", toFlush.size());
+        var semaphore = new Semaphore(50);
+        var futures = toFlush.stream().map(p -> CompletableFuture.runAsync(() -> {
+            try {
+                semaphore.acquire();
+                try {
+                    p.flush();
+                } finally {
+                    semaphore.release();
+                }
+            } catch (Exception e) {
+                log.warn("Error flushing producer {}: {}", p.clientName(), e.toString());
+            }
+        }, executor)).toArray(CompletableFuture[]::new);
+
+        CompletableFuture.allOf(futures).join();
+        log.info("Flushed {} producers", toFlush.size());
     }
 
     @Override
@@ -824,8 +953,11 @@ public class LocalWorker implements Worker {
         stats.resetAll();
         metricsEndpoint.reset();
         metricsEndpoint.setKafkaMetricsSources(null);
-        producersPaused = false;
+        // Set testCompleted before clearing producersPaused so a waking paused
+        // producer thread cannot slip through another send iteration.
         testCompleted = true;
+        producersPaused = false;
+        unparkAllProducers();
 
         // Wait for recreation thread to finish so no orphan consumers are created after snapshot
         if (recreationThread != null) {
@@ -845,14 +977,25 @@ public class LocalWorker implements Worker {
         }
 
         // Snapshot current lists and launch async close
-        var producerSnapshot = List.copyOf(producers);
-        var consumerSnapshot = List.copyOf(consumers);
-        var probeProducerSnapshot = List.copyOf(probeProducersList);
+        List<KafkaProducerWrapper> producerSnapshot;
+        List<AutoCloseable> consumerSnapshot;
+        List<RawProducer<String, byte[]>> probeProducerSnapshot;
+        RawConsumer<String, byte[]> probeConsumerSnapshot;
+        synchronized (this) {
+            producerSnapshot = List.copyOf(producers);
+            consumerSnapshot = List.copyOf(consumers);
+            probeProducerSnapshot = List.copyOf(probeProducersList);
+            probeConsumerSnapshot = probeConsumer;
+        }
+        List<String> producerTaskNames = List.copyOf(producerTasks.keySet());
 
         // Thread.ofVirtual().name("stop-all").start(() -> {
         Thread.ofPlatform().name("stop-all").start(() -> {
             try {
-                Thread.sleep(1000); // grace period for poll loops to exit
+                waitForProducerTasksToStop(producerTaskNames);
+                if (!consumerSnapshot.isEmpty() || !probeProducerSnapshot.isEmpty() || probeConsumerSnapshot != null) {
+                    Thread.sleep(1000); // grace period for poll loops to exit
+                }
 
                 closeInParallel("producers", producerSnapshot);
                 closeInParallel("consumers", consumerSnapshot);
@@ -860,20 +1003,24 @@ public class LocalWorker implements Worker {
             } catch (Exception e) {
                 log.error("Error during parallel close", e);
             } finally {
-                producers.clear();
+                synchronized (LocalWorker.this) {
+                    producers.clear();
+                    consumers.clear();
+                    probeProducersList.clear();
+                    probeConsumer = null;
+                    consumerSet = null;
+                    consumerCallback = null;
+                }
                 producerTasks.clear();
                 producerThreads.clear();
+                pausedProducers.clear();
                 activeProducerGenerations.clear();
-                consumers.clear();
-                probeProducersList.clear();
-                probeConsumer = null;
                 producerFailures.clear();
+                producerStopFlags.clear();
                 producerSequences.clear();
                 correctnessEnabled = false;
                 correctnessConfig = null;
                 correctnessTracker = null;
-                consumerSet = null;
-                consumerCallback = null;
                 availabilityEnabled = false;
                 availabilityRecorder = null;
                 availabilityConfig = null;
@@ -968,8 +1115,8 @@ public class LocalWorker implements Worker {
         this.datasetGenerator = new DatasetGenerator(dataset);
         this.recordFormat = dataset.format();
         updateRecordPrinter();
-        log.info("Dataset: preset={} format={} columns={} keyColumn={}",
-                dataset.preset(), dataset.format(), dataset.columns().size(), dataset.keyColumn());
+        log.info("Dataset: preset={} format={} fields={} keyField={}",
+                dataset.preset(), dataset.format(), dataset.fields().size(), dataset.keyField());
     }
 
     @Override
@@ -1051,7 +1198,7 @@ public class LocalWorker implements Worker {
         if (kafkaConfig == null) {
             throw new IOException("addProducers: setKafkaConfig must be called first");
         }
-        var producerProps = kafkaConfig.producerProperties();
+        var producerProps = withDatasetSerde(kafkaConfig.producerProperties(), true);
         boolean transactional = kafkaConfig.transactionsEnabled();
         String hostname = transactional ? HostUtil.hostname() : null;
 
@@ -1062,7 +1209,7 @@ public class LocalWorker implements Worker {
             // Defence-in-depth: if a prior remove left this name flagged stopped,
             // clear it here so the replacement runProducer task starts cleanly.
             stopFlagFor(vp.name()).set(false);
-            var kafkaProducer = KafkaSpi.factory().<String, byte[]>newProducer(perProducerProps);
+            var kafkaProducer = KafkaSpi.factory().<String, Object>newProducer(perProducerProps);
             var wrapper = new KafkaProducerWrapper(kafkaProducer, vp.topic(), vp.name(),
                     vp.producerIdx(), vp.pinnedPartitions(), transactional);
             initTransactionsTimed(wrapper, perProducerProps);
@@ -1085,27 +1232,30 @@ public class LocalWorker implements Worker {
     @Override
     public synchronized void removeProducers(List<String> producerNames) throws IOException {
         if (producerNames.isEmpty()) return;
-        // Phase 1: signal each producer's runProducer task to exit cleanly.
-        // The loop checks its AtomicBoolean flag before and after its rate-limiter sleep.
-        for (String name : producerNames) {
-            stopFlagFor(name).set(true);
-        }
-        unparkProducerTasks(producerNames);
-        waitForProducerTasksToStop(producerNames);
-        // Phase 2: snapshot matching wrappers, drop them from `producers`
-        // before closing (so readers don't see closing-but-still-listed
-        // wrappers), then close in parallel. close() is blocking and flushes
-        // any remaining in-flight sends; doing them concurrently keeps a
-        // many-producer restart from serialising on per-producer flush time.
         Set<String> toRemove = new HashSet<>(producerNames);
-        List<KafkaProducerWrapper> toClose = new ArrayList<>();
-        for (Iterator<KafkaProducerWrapper> it = producers.iterator(); it.hasNext(); ) {
-            KafkaProducerWrapper p = it.next();
-            if (toRemove.contains(p.clientName())) {
-                toClose.add(p);
-                it.remove();
+        // Phase 1: signal only stop flags already registered on this worker so
+        // unowned names never allocate orphan entries in producerStopFlags.
+        for (String name : toRemove) {
+            AtomicBoolean flag = producerStopFlags.get(name);
+            if (flag != null) {
+                flag.set(true);
             }
         }
+        unparkProducerTasks(toRemove);
+        waitForProducerTasksToStop(toRemove);
+        // Phase 2: partition `producers` in one O(P_w) pass (avoiding O(P_w^2)
+        // ArrayList.Iterator.remove() shifting), swap in `kept`, then close in
+        // parallel so many-producer restarts don't serialise on flush time.
+        List<KafkaProducerWrapper> kept = new ArrayList<>(producers.size());
+        List<KafkaProducerWrapper> toClose = new ArrayList<>();
+        for (KafkaProducerWrapper p : producers) {
+            if (toRemove.contains(p.clientName())) {
+                toClose.add(p);
+            } else {
+                kept.add(p);
+            }
+        }
+        producers = kept;
         // Wrap so per-name success / failure logging survives the parallel
         // close (closeInParallel's own catch only carries the label).
         List<AutoCloseable> wrapped = toClose.stream().map(p -> (AutoCloseable) () -> {
@@ -1117,17 +1267,22 @@ public class LocalWorker implements Worker {
             }
         }).toList();
         closeInParallel("producers", wrapped);
-        producerTasks.keySet().removeAll(producerNames);
-        producerThreads.keySet().removeAll(producerNames);
-        activeProducerGenerations.keySet().removeAll(producerNames);
-        producerFailures.keySet().removeAll(producerNames);
-        // Clean up producerStopFlags for ALL requested names (including any name whose
-        // wrapper was absent after a failed restart) so a subsequent addProducers starts clean.
-        producerStopFlags.keySet().removeAll(producerNames);
-        updateKafkaMetricsSources();
+        // Remove each name directly (O(K)) instead of removeAll(List), which falls
+        // back to O(P_w * K) linear contains() when map.size() <= list.size().
+        for (String name : toRemove) {
+            producerTasks.remove(name);
+            producerThreads.remove(name);
+            pausedProducers.remove(name);
+            activeProducerGenerations.remove(name);
+            producerFailures.remove(name);
+            producerStopFlags.remove(name);
+        }
+        if (!toClose.isEmpty()) {
+            updateKafkaMetricsSources();
+        }
     }
 
-    private void unparkProducerTasks(List<String> producerNames) {
+    private void unparkProducerTasks(Collection<String> producerNames) {
         for (String name : producerNames) {
             Thread thread = producerThreads.get(name);
             if (thread != null) {
@@ -1143,7 +1298,7 @@ public class LocalWorker implements Worker {
      * Kafka call; in that rare case close() is still attempted and the warning
      * gives the worker log a direct clue about the lifecycle race.
      */
-    private void waitForProducerTasksToStop(List<String> producerNames) {
+    private void waitForProducerTasksToStop(Collection<String> producerNames) {
         long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         for (String name : producerNames) {
             Future<?> task = producerTasks.get(name);
@@ -1211,22 +1366,21 @@ public class LocalWorker implements Worker {
     @Override
     public synchronized void removeConsumers(List<String> consumerNames) throws IOException {
         if (consumerNames.isEmpty()) return;
-        // Drop matching wrappers + matching VirtualConsumer entries from
-        // consumerSet. We rebuild consumerSet rather than mutate so the
-        // record's invariants stay intact.
+        // Partition matching wrappers out of `consumers` in one O(C_w) pass
+        // (avoiding O(C_w^2) ArrayList.Iterator.remove() shifting), swap in the
+        // kept list before closing, then close in parallel.
         Set<String> toRemove = new HashSet<>(consumerNames);
-        // Snapshot matching wrappers and drop them from `consumers` before
-        // closing — readers like getHealth / updateKafkaMetricsSources won't
-        // see closing-but-still-listed wrappers — then close in parallel.
+        List<AutoCloseable> keptWrappers = new ArrayList<>(consumers.size());
         List<AutoCloseable> toClose = new ArrayList<>();
-        for (Iterator<AutoCloseable> it = consumers.iterator(); it.hasNext(); ) {
-            AutoCloseable c = it.next();
+        for (AutoCloseable c : consumers) {
             String name = consumerName(c);
             if (name != null && toRemove.contains(name)) {
                 toClose.add(c);
-                it.remove();
+            } else {
+                keptWrappers.add(c);
             }
         }
+        consumers = keptWrappers;
         // Wrap so per-name success / failure logging survives the parallel
         // close (closeInParallel's own catch only carries the label).
         List<AutoCloseable> wrapped = toClose.stream().map(c -> (AutoCloseable) () -> {
@@ -1240,7 +1394,7 @@ public class LocalWorker implements Worker {
         }).toList();
         closeInParallel("consumers", wrapped);
         if (consumerSet != null) {
-            List<VirtualConsumer> kept = new ArrayList<>();
+            List<VirtualConsumer> kept = new ArrayList<>(consumerSet.consumers().size());
             for (VirtualConsumer vc : consumerSet.consumers()) {
                 if (!toRemove.contains(vc.name())) kept.add(vc);
             }
@@ -1248,7 +1402,9 @@ public class LocalWorker implements Worker {
                     consumerSet.consumerProcMsMin(), consumerSet.consumerProcMsMax(), consumerSet.consumerProcParallelism(),
                     consumerSet.consumerProcMode(), consumerSet.consumerProcCapacity());
         }
-        updateKafkaMetricsSources();
+        if (!toClose.isEmpty()) {
+            updateKafkaMetricsSources();
+        }
     }
 
     @Override
@@ -1358,7 +1514,7 @@ public class LocalWorker implements Worker {
             KafkaSpi.requireShareGroups(
                     "Consumer at index " + index + " (group=" + vc.consumerGroup() + ", topic=" + vc.topic() + ")");
 
-            var consumerProps = kafkaConfig.shareConsumerProperties();
+            var consumerProps = withDatasetSerde(kafkaConfig.shareConsumerProperties(), false);
             var clientProps = new Properties();
             clientProps.put(ConsumerConfig.GROUP_ID_CONFIG, vc.consumerGroup());
             clientProps.put(ConsumerConfig.REQUEST_TIMEOUT_MS_CONFIG, 120_000);
@@ -1372,20 +1528,24 @@ public class LocalWorker implements Worker {
                 allProps.put(k, v);
             });
 
-            // Zero-copy ByteBuffer values avoid a per-record byte[] copy in ByteArrayDeserializer;
-            // skip UTF-8 key deserialization completely unless message printing is enabled.
-            clientProps.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteBufferDeserializer.class.getName());
+            // Upgrade default ByteArrayDeserializer to zero-copy ByteBufferDeserializer
+            // (preserving DatasetDeserializer when decoding AVRO/JSON rows); skip UTF-8
+            // key deserialization completely unless message printing is enabled.
+            if (ByteArrayDeserializer.class.getName().equals(
+                    clientProps.get(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG))) {
+                clientProps.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteBufferDeserializer.class.getName());
+            }
             if (!printMessages && !printContents) {
                 clientProps.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, NoOpDeserializer.class.getName());
             }
 
-            var kafkaConsumer = KafkaSpi.factory().<String, ByteBuffer>newShareConsumer(clientProps);
+            var kafkaConsumer = KafkaSpi.factory().<String, Object>newShareConsumer(clientProps);
             return new KafkaShareConsumerWrapper(kafkaConsumer, allProps, consumerCallback, vc.topic(),
                     vc.name(),
                     consumerSet.consumerProcMsMin(), consumerSet.consumerProcMsMax(), consumerSet.consumerProcParallelism(),
                     printMessages, consumerRecordPrinter, recordFormat, consumedThroughFlink);
         } else {
-            var consumerProps = kafkaConfig.classicConsumerProperties();
+            var consumerProps = withDatasetSerde(kafkaConfig.classicConsumerProperties(), false);
             var clientProps = new Properties();
             clientProps.put(ConsumerConfig.GROUP_ID_CONFIG, vc.consumerGroup());
             clientProps.put(ConsumerConfig.REQUEST_TIMEOUT_MS_CONFIG, 120_000);
@@ -1399,7 +1559,10 @@ public class LocalWorker implements Worker {
                 allProps.put(k, v);
             });
 
-            clientProps.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteBufferDeserializer.class.getName());
+            if (ByteArrayDeserializer.class.getName().equals(
+                    clientProps.get(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG))) {
+                clientProps.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteBufferDeserializer.class.getName());
+            }
             if (!printMessages && !printContents) {
                 clientProps.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, NoOpDeserializer.class.getName());
             }
@@ -1410,7 +1573,7 @@ public class LocalWorker implements Worker {
                     ? null
                     : vc.staticPartitions();
 
-            var kafkaConsumer = KafkaSpi.factory().<String, ByteBuffer>newConsumer(clientProps);
+            var kafkaConsumer = KafkaSpi.factory().<String, Object>newConsumer(clientProps);
             return new KafkaConsumerWrapper(kafkaConsumer, allProps, consumerCallback, vc.topic(),
                     vc.name(),
                     consumerSet.consumerProcMsMin(), consumerSet.consumerProcMsMax(), consumerSet.consumerProcParallelism(),

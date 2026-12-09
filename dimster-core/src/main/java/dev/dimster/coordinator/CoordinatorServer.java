@@ -387,7 +387,7 @@ public class CoordinatorServer {
                 resultsSubDir.mkdirs();
                 File runRequestFile = new File(resultsSubDir, "run-request.json");
                 jsonWriter.writeValue(runRequestFile, request);
-                log.info("Saved run request to {}", runRequestFile.getPath());
+                log.debug("Saved run request to {}", runRequestFile.getPath());
 
                 // Initialize checkpoint with runRequestFile path
                 Checkpoint cp = new Checkpoint();
@@ -455,11 +455,11 @@ public class CoordinatorServer {
     private TopologyPlanner.WorkerMode buildMode(RunRequest request) {
         String assignment = request.topology();
         if ("separated".equals(assignment) || "ensemble".equals(assignment)) {
-            log.info("Using separated worker assignment");
+            log.debug("Using separated worker assignment");
             return TopologyPlanner.WorkerMode.SEPARATED;
         }
         // Default: mixed (also accepts legacy "swarm")
-        log.info("Using mixed worker assignment");
+        log.debug("Using mixed worker assignment");
         return TopologyPlanner.WorkerMode.MIXED;
     }
 }

@@ -1,10 +1,14 @@
 package dev.dimster;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.dataformat.yaml.YAMLFactory;
 import dev.dimster.ScenarioExpander.TestPoint;
 import dev.dimster.engines.explore.ExploreDimensions;
 import dev.dimster.engines.explore.ExploreWorkload.ExploreConfig;
 import dev.dimster.engines.run.RunConfig;
 import dev.dimster.engines.run.RunDimensions;
+import dev.dimster.engines.run.Workload;
 import dev.dimster.kafka.KafkaConfig;
 import dev.dimster.utils.distributor.MessageDistributorType;
 
@@ -527,9 +531,9 @@ public class ScenarioExpanderTest {
 
     // ─── Datasets ─────────────────────────────────────────────────────
 
-    private static dev.dimster.datagen.DatasetSpec dataset(String preset,
-                                                           dev.dimster.datagen.RecordFormat format) {
-        var spec = new dev.dimster.datagen.DatasetSpec();
+    private static dev.dimster.datagen.spec.DatasetSpec dataset(String preset,
+                                                           dev.dimster.datagen.spec.DatasetFormat format) {
+        var spec = new dev.dimster.datagen.spec.DatasetSpec();
         spec.preset = preset;
         spec.format = format;
         return spec;
@@ -539,14 +543,14 @@ public class ScenarioExpanderTest {
     public void datasetIsAPerTestPointDimensionAndSetsTheEstimatedMessageSize() {
         BaseWorkload base = baseWorkloadWithoutKafkaConfig();
         Scenario s = emptyScenario("formats");
-        s.dataset = List.of(dataset("taxi", dev.dimster.datagen.RecordFormat.AVRO),
-                dataset("taxi", dev.dimster.datagen.RecordFormat.JSON));
+        s.dataset = List.of(dataset("taxi", dev.dimster.datagen.spec.DatasetFormat.AVRO),
+                dataset("taxi", dev.dimster.datagen.spec.DatasetFormat.JSON));
 
         List<TestPoint> points = ScenarioExpander.expand(base, List.of(s), null);
 
         assertEquals(2, points.size());
-        assertEquals(dev.dimster.datagen.RecordFormat.AVRO, points.get(0).dataset().format());
-        assertEquals(dev.dimster.datagen.RecordFormat.JSON, points.get(1).dataset().format());
+        assertEquals(dev.dimster.datagen.spec.DatasetFormat.AVRO, points.get(0).dataset().format());
+        assertEquals(dev.dimster.datagen.spec.DatasetFormat.JSON, points.get(1).dataset().format());
         // messageSize is the estimated average record size, not the base 1024.
         int avro = points.get(0).messageSize();
         int json = points.get(1).messageSize();
@@ -555,19 +559,64 @@ public class ScenarioExpanderTest {
     }
 
     @Test
+    public void scenarioDatasetsMergeOntoTheBaseDataset() {
+        BaseWorkload base = baseWorkloadWithoutKafkaConfig();
+        base.dataset = dataset("wide50", dev.dimster.datagen.spec.DatasetFormat.AVRO);
+        base.dataset.fields = new java.util.LinkedHashMap<>();
+        var bucket = new dev.dimster.datagen.spec.FieldSpec();
+        bucket.runLength = 1000;
+        base.dataset.fields.put("bucket", bucket);
+
+        // A format alone keeps the base preset and field overrides.
+        Scenario format = emptyScenario("format");
+        format.dataset = List.of(dataset(null, dev.dimster.datagen.spec.DatasetFormat.JSON));
+        // Field overrides merge property by property onto the base's.
+        Scenario runLength = emptyScenario("runLength");
+        var shorter = dataset(null, null);
+        shorter.fields = new java.util.LinkedHashMap<>();
+        var shortRuns = new dev.dimster.datagen.spec.FieldSpec();
+        shortRuns.runLength = 10;
+        shorter.fields.put("bucket", shortRuns);
+        runLength.dataset = List.of(shorter);
+        // A different preset is a whole definition of its own.
+        Scenario other = emptyScenario("other");
+        other.dataset = List.of(dataset("clicks", null));
+
+        List<TestPoint> points = ScenarioExpander.expand(base, List.of(format, runLength, other), null);
+
+        var json = points.get(0).dataset();
+        assertEquals("wide50", json.preset());
+        assertEquals(dev.dimster.datagen.spec.DatasetFormat.JSON, json.format());
+        assertEquals(1000, bucket(json).runLength());
+        var runs = points.get(1).dataset();
+        assertEquals(dev.dimster.datagen.spec.DatasetFormat.AVRO, runs.format());
+        assertEquals(10, bucket(runs).runLength());
+        // Only runLength was overridden; the preset's other properties remain.
+        assertEquals(100, bucket(runs).cardinality());
+        assertFalse(bucket(runs).scramble());
+        var clicks = points.get(2).dataset();
+        assertEquals("clicks", clicks.preset());
+        assertEquals(dev.dimster.datagen.spec.DatasetFormat.AVRO, clicks.format());
+    }
+
+    private static dev.dimster.datagen.spec.ResolvedDataset.Field bucket(dev.dimster.datagen.spec.ResolvedDataset d) {
+        return d.fields().stream().filter(f -> f.name().equals("bucket")).findFirst().orElseThrow();
+    }
+
+    @Test
     public void baseDatasetAppliesWithoutScenariosAndDefaultsToThePayloadDataset() {
         BaseWorkload base = baseWorkloadWithoutKafkaConfig();
         TestPoint payload = ScenarioExpander.expand(base, null, null).get(0);
         assertTrue(payload.dataset().isPayloadDataset());
-        assertEquals(dev.dimster.datagen.RecordFormat.RAW, payload.dataset().format());
+        assertEquals(dev.dimster.datagen.spec.DatasetFormat.RAW, payload.dataset().format());
         // A 1-byte header plus 1023 payload bytes: normal records are messageSize bytes.
-        assertEquals(1023, payload.dataset().columns().get(0).maxLength());
+        assertEquals(1023, payload.dataset().fields().get(0).maxLength());
         assertEquals(1024, payload.messageSize());
 
         base.dataset = dataset("clicks", null);
         TestPoint point = ScenarioExpander.expand(base, null, null).get(0);
         assertEquals("clicks", point.dataset().preset());
-        assertEquals(dev.dimster.datagen.RecordFormat.AVRO, point.dataset().format());
+        assertEquals(dev.dimster.datagen.spec.DatasetFormat.AVRO, point.dataset().format());
     }
 
     @Test
@@ -580,23 +629,23 @@ public class ScenarioExpanderTest {
         assertRejected(base, sizes, "messageSize does not apply");
 
         Scenario keyWithoutDataset = emptyScenario("keys");
-        keyWithoutDataset.messageDistributor = List.of(MessageDistributorType.KEY_COLUMN);
+        keyWithoutDataset.messageDistributor = List.of(MessageDistributorType.KEY_FIELD);
         assertRejected(base, keyWithoutDataset, "requires a dataset");
 
-        Scenario keyColumnUnused = emptyScenario("unused");
+        Scenario keyFieldUnused = emptyScenario("unused");
         var withKey = dataset("clicks", null);
-        withKey.keyColumn = "user_id";
-        keyColumnUnused.dataset = List.of(withKey);
-        assertRejected(base, keyColumnUnused, "must be used together");
+        withKey.keyField = "user_id";
+        keyFieldUnused.dataset = List.of(withKey);
+        assertRejected(base, keyFieldUnused, "must be used together");
 
-        Scenario badColumn = emptyScenario("bad");
+        Scenario badField = emptyScenario("bad");
         var bad = dataset("clicks", null);
-        bad.columns = new java.util.LinkedHashMap<>();
-        var col = new dev.dimster.datagen.ColumnSpec();
+        bad.fields = new java.util.LinkedHashMap<>();
+        var col = new dev.dimster.datagen.spec.FieldSpec();
         col.cardinality = 0L;
-        bad.columns.put("country", col);
-        badColumn.dataset = List.of(bad);
-        assertRejected(base, badColumn, "dataset column 'country'");
+        bad.fields.put("country", col);
+        badField.dataset = List.of(bad);
+        assertRejected(base, badField, "dataset field 'country'");
 
         Scenario mismatched = emptyScenario("mismatched");
         mismatched.dataset = List.of(dataset("clicks", null), dataset("taxi", null));
@@ -605,14 +654,148 @@ public class ScenarioExpanderTest {
     }
 
     @Test
-    public void keyColumnWithKeyColumnDistributorIsAccepted() {
+    public void keyFieldWithKeyFieldDistributorIsAccepted() {
         BaseWorkload base = baseWorkloadWithoutKafkaConfig();
         Scenario s = emptyScenario("keys");
         var withKey = dataset("clicks", null);
-        withKey.keyColumn = "user_id";
+        withKey.keyField = "user_id";
         s.dataset = List.of(withKey);
-        s.messageDistributor = List.of(MessageDistributorType.KEY_COLUMN);
-        assertEquals("user_id", ScenarioExpander.expand(base, List.of(s), null).get(0).dataset().keyColumn());
+        s.messageDistributor = List.of(MessageDistributorType.KEY_FIELD);
+        assertEquals("user_id", ScenarioExpander.expand(base, List.of(s), null).get(0).dataset().keyField());
+    }
+
+    private static final ObjectMapper YAML = new ObjectMapper(new YAMLFactory())
+            .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, true)
+            .enable(DeserializationFeature.ACCEPT_SINGLE_VALUE_AS_ARRAY);
+
+    @Test
+    public void yamlKafkaConfigSweepOmitsNullEntriesAndKeepsLiteralNoneAndEmptyString() throws Exception {
+        String yaml = """
+                name: compression-and-compaction
+                baseWorkload:
+                  topics: 1
+                  partitionsPerTopic: 6
+                  producersPerTopic: 1
+                  consumerGroupsPerTopic: 1
+                  consumersPerGroup: 1
+                  producerRate: 1000
+                  dataset:
+                    preset: taxi
+                  kafkaConfig:
+                    replicationFactor: 3
+                    topicConfig:
+                      min.insync.replicas: 2
+                      cleanup.policy: compact
+                      min.compaction.lag.ms: 60000
+                    producerConfig:
+                      acks: all
+                      compression.zstd.level: 3
+                scenarios:
+                  - name: formats
+                    label: ["avro-none", "json-zstd-1", "avro-zstd-6"]
+                    dataset:
+                      - {format: AVRO}
+                      - {format: JSON}
+                      - {format: AVRO}
+                    kafkaConfig:
+                      topicConfig:
+                        cleanup.policy: [delete, compact, compact]
+                        min.compaction.lag.ms: [null, 10000, 60000]
+                      producerConfig:
+                        compression.type: [none, zstd, zstd]
+                        compression.zstd.level: [~, 1, 6]
+                      classicConsumerConfig:
+                        client.rack: [null, "", "az-1"]
+                """;
+        Workload w = YAML.readValue(yaml, Workload.class);
+        List<TestPoint> points = ScenarioExpander.expand(w.baseWorkload, w.scenarios, null);
+
+        assertEquals(3, points.size());
+
+        KafkaConfig p0 = points.get(0).kafkaConfig();
+        assertEquals(Map.of("min.insync.replicas", "2", "cleanup.policy", "delete"), p0.topicProperties());
+        assertFalse(p0.topicConfig.containsKey("min.compaction.lag.ms"));
+        assertEquals("none", p0.producerProperties().getProperty("compression.type"));
+        assertFalse(p0.producerConfig.containsKey("compression.zstd.level"));
+        assertNull(p0.producerProperties().getProperty("compression.zstd.level"));
+        assertFalse(p0.classicConsumerConfig.containsKey("client.rack"));
+
+        KafkaConfig p1 = points.get(1).kafkaConfig();
+        assertEquals(Map.of("min.insync.replicas", "2", "cleanup.policy", "compact", "min.compaction.lag.ms", "10000"),
+                p1.topicProperties());
+        assertEquals("1", p1.producerProperties().getProperty("compression.zstd.level"));
+        assertEquals("zstd", p1.producerProperties().getProperty("compression.type"));
+        assertEquals("", p1.classicConsumerConfig.get("client.rack"));
+
+        KafkaConfig p2 = points.get(2).kafkaConfig();
+        assertEquals("60000", p2.topicProperties().get("min.compaction.lag.ms"));
+        assertEquals("6", p2.producerProperties().getProperty("compression.zstd.level"));
+        assertEquals("zstd", p2.producerProperties().getProperty("compression.type"));
+        assertEquals("az-1", p2.classicConsumerConfig.get("client.rack"));
+    }
+
+    @Test
+    public void yamlScalarNullUnsetsBaseAndFileKafkaConfigProperties() throws Exception {
+        KafkaConfig file = kafkaConfig("file", (short) 3,
+                map("bootstrap.servers", "kafka:9092"),
+                map("min.insync.replicas", 2, "cleanup.policy", "compact", "min.compaction.lag.ms", 60000),
+                map("acks", "all", "compression.zstd.level", 3),
+                null, null);
+
+        String noScenariosYaml = """
+                name: base-unset
+                baseWorkload:
+                  kafkaConfig:
+                    topicConfig:
+                      cleanup.policy: delete
+                      min.compaction.lag.ms: null
+                    producerConfig:
+                      compression.zstd.level: ~
+                """;
+        Workload baseOnly = YAML.readValue(noScenariosYaml, Workload.class);
+        List<TestPoint> basePoints = ScenarioExpander.expand(baseOnly.baseWorkload, baseOnly.scenarios, file);
+        assertEquals(1, basePoints.size());
+        assertEquals(Map.of("min.insync.replicas", "2", "cleanup.policy", "delete"),
+                basePoints.get(0).kafkaConfig().topicProperties());
+        assertFalse(basePoints.get(0).kafkaConfig().topicConfig.containsKey("min.compaction.lag.ms"));
+        assertFalse(basePoints.get(0).kafkaConfig().producerConfig.containsKey("compression.zstd.level"));
+
+        String scenarioYaml = """
+                name: scenario-unset
+                baseWorkload: {}
+                scenarios:
+                  - name: plain
+                    kafkaConfig:
+                      topicConfig:
+                        cleanup.policy: delete
+                        min.compaction.lag.ms: null
+                      producerConfig:
+                        compression.zstd.level: null
+                """;
+        Workload withScenario = YAML.readValue(scenarioYaml, Workload.class);
+        List<TestPoint> scenarioPoints = ScenarioExpander.expand(
+                withScenario.baseWorkload, withScenario.scenarios, file);
+        assertEquals(1, scenarioPoints.size());
+        assertEquals(Map.of("min.insync.replicas", "2", "cleanup.policy", "delete"),
+                scenarioPoints.get(0).kafkaConfig().topicProperties());
+        assertFalse(scenarioPoints.get(0).kafkaConfig().topicConfig.containsKey("min.compaction.lag.ms"));
+        assertFalse(scenarioPoints.get(0).kafkaConfig().producerConfig.containsKey("compression.zstd.level"));
+    }
+
+    @Test
+    public void yamlKafkaConfigNullSweepStillValidatesLength() throws Exception {
+        String yaml = """
+                name: mismatch
+                baseWorkload: {}
+                scenarios:
+                  - name: bad-length
+                    label: ["a", "b", "c"]
+                    kafkaConfig:
+                      topicConfig:
+                        min.compaction.lag.ms: [null, 10000]
+                """;
+        Workload w = YAML.readValue(yaml, Workload.class);
+        assertRejected(w.baseWorkload, w.scenarios.get(0), "min.compaction.lag.ms has 2 elements but expected 3");
     }
 
     private static void assertRejected(BaseWorkload base, Scenario s, String message) {

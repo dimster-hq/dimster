@@ -50,20 +50,20 @@ baseWorkload:
     parallelism: 2
 ```
 
-A Flink workload needs a `dataset`, because Flink reads the records through the dataset's schema. The default payload dataset is opaque bytes, so it can't be used. Field reference: [`flink` in the workload reference](../reference/workloads.md#flink-sql-stage). The examples are in `run/workloads/flink-test/`.
+A Flink workload needs an AVRO or JSON `dataset`, because Flink reads the records through the dataset's schema (the default payload dataset is opaque bytes and can't be used). Field reference: [`flink` in the workload reference](../reference/workloads.md#flink-sql-stage). The examples are in `run/workloads/flink-test/`.
 
 ## The `source` table
 
-`source` has the dataset's columns, plus three Dimster columns:
+`source` has a column for each of the dataset's fields, plus three Dimster columns:
 
 | Column | Type | What it is |
 |---|---|---|
 | `_dimster` | `BYTES` (AVRO), `STRING` (JSON, lowercase hex) | Dimster's record header: the message type and, in correctness mode, sequence numbers. |
-| *dataset columns* | see below | In the dataset's order. A column with a `nullRate` is nullable; the others are `NOT NULL`. |
+| *dataset fields* | see below | One column per field, in the dataset's order. A field with a `nullRate` is nullable; the others are `NOT NULL`. |
 | `_dimster_key` | `STRING` | The record key, or null. |
 | `_dimster_ts` | `TIMESTAMP_LTZ(3)` | The record's Kafka timestamp: when the producer sent it. |
 
-Dataset column types map to Flink types as follows:
+Dataset field types map to Flink types as follows:
 
 | Dataset type | Flink type |
 |---|---|
@@ -91,7 +91,7 @@ FROM source
 
 A query without them fails when the test point starts, with an error saying so.
 
-`_dimster_key` is optional. Keeping it makes it the output record's key, so the output topic is partitioned like the input (for example by `user_id` with a `KEY_COLUMN` distributor). Without it, output records have no key, and the sink spreads them with Kafka's default partitioner.
+`_dimster_key` is optional. Keeping it makes it the output record's key, so the output topic is partitioned like the input (for example by `user_id` with a `KEY_FIELD` distributor). Without it, output records have no key, and the sink spreads them with Kafka's default partitioner.
 
 The output records are in the dataset's format (AVRO or JSON) with the query's columns. Dimster derives the output schema from the query, so there is nothing to declare (see [How schemas flow](#how-schemas-flow)). With `SELECT *`, output records are byte for byte the input records.
 
@@ -104,7 +104,7 @@ workload dataset ──► coordinator resolves it (ResolvedDataset)
                        │
                        ├──► producers:  encode rows with the dataset's schema
                        │
-                       ├──► Flink job:  source table generated from the dataset's columns
+                       ├──► Flink job:  source table generated from the dataset's fields
                        │                 └─ SELECT ──► planner resolves the output schema ──► sink table
                        │
                        └──► consumers:  read only the format, to find _dimster
@@ -112,22 +112,22 @@ workload dataset ──► coordinator resolves it (ResolvedDataset)
 
 ### The coordinator
 
-When it expands the workload into test points, the coordinator resolves each test point's `dataset` (a preset or explicit columns) into a `ResolvedDataset`: the format and an ordered list of columns, each with its type and nullability. At the start of a test point, it sends the `ResolvedDataset` to every worker as JSON (`/set-dataset`), and tells the consumer workers that their records come through Flink (`/set-consumed-through-flink`).
+When it expands the workload into test points, the coordinator resolves each test point's `dataset` (a preset or explicit fields) into a `ResolvedDataset`: the format and an ordered list of fields, each with its type and nullability. At the start of a test point, it sends the `ResolvedDataset` to every worker as JSON (`/set-dataset`), and tells the consumer workers that their records come through Flink (`/set-consumed-through-flink`).
 
 ### Producers
 
-Producers encode each generated row in the dataset's format, with `_dimster` first and then the columns in dataset order:
+Producers encode each generated row in the dataset's format, with `_dimster` first and then the fields in dataset order:
 
-- **AVRO**: Avro binary, as described by `ResolvedDataset.avroSchema()`. Nullable columns are `["null", T]` unions. There is no schema or schema id in the record, only the field values in order.
-- **JSON**: an object whose first member is `"_dimster":"<hex>"`, followed by the columns. `BYTES` columns are lowercase hex.
+- **AVRO**: Avro binary, as described by `ResolvedDataset.avroSchema()`. Nullable fields are `["null", T]` unions. There is no schema or schema id in the record, only the field values in order.
+- **JSON**: an object whose first member is `"_dimster":"<hex>"`, followed by the fields. `BYTES` fields are lowercase hex.
 
 The record timestamp is left unset, so the Kafka client stamps it with the send time.
 
 ### Flink: the source table
 
-The coordinator turns the dataset's columns into Flink SQL columns (`FlinkJobSpec.columns()`, using the [type mapping](#the-source-table) above). It sends them in the job spec, a JSON document passed base64-encoded as the runner jar's only argument when the job is submitted.
+The coordinator turns the dataset's fields into Flink SQL columns (`FlinkJobSpec.columns()`, using the [type mapping](#the-source-table) above). It sends them in the job spec, a JSON document passed base64-encoded as the runner jar's only argument when the job is submitted.
 
-The runner generates the `source` table from them: `_dimster`, then the dataset columns in dataset order, then `_dimster_key` from the record key (`key.format = raw`) and `_dimster_ts` from the record's timestamp metadata. The value format is Flink's `avro` or `json`, not `avro-confluent`, because there is no registry.
+The runner generates the `source` table from them: `_dimster`, then a column per dataset field in dataset order, then `_dimster_key` from the record key (`key.format = raw`) and `_dimster_ts` from the record's timestamp metadata. The value format is Flink's `avro` or `json`, not `avro-confluent`, because there is no registry.
 
 This works because both sides use the same plain encoding. Flink's `avro` format builds its Avro schema from the table's columns, in column order, with nullable columns as `["null", T]` unions, and reads records with no schema id. That is exactly how producers wrote them, so Flink decodes them as they are. Logical types don't matter: a `TIMESTAMP` column is `timestamp-millis` in Dimster's Avro schema and `BIGINT` in Flink, and both are encoded as a long.
 
@@ -148,7 +148,7 @@ The runner's `main` runs on the JobManager while the job is being submitted, so 
 
 ### Consumers
 
-The output schema isn't stored or sent anywhere: it exists only inside the Flink job. Consumers don't need it, because they never decode dataset columns. They read only:
+The output schema isn't stored or sent anywhere: it exists only inside the Flink job. Consumers don't need it, because with a Flink stage they don't decode records, whatever `dimster.decode` says: Flink's output doesn't have the dataset's fields. They read only:
 
 - the message type and header from `_dimster`, found from the format alone: in Avro it is a length-prefixed byte string at the start of the value, and in JSON it is the first member;
 - the record timestamp, for end-to-end latency, which is the producer's send time carried through `_dimster_ts`;
@@ -174,7 +174,7 @@ The sink then writes only what consumers read:
 - `_dimster_ts` as the record timestamp;
 - the emit-time header.
 
-The query is unchanged and validated as before, so it still has to return `_dimster` and `_dimster_ts`. The source still decodes every column (the Kafka source has no projection pushdown), and filters still run, so selectivity is the same. Flink's planner drops the expressions of columns that aren't written, though, so a projection such as `UPPER(country)` isn't evaluated. Producer-to-Flink latency then leaves out the cost of computing those columns.
+The query is unchanged and validated as before, so it still has to return `_dimster` and `_dimster_ts`. It also still runs in full: a projection such as `UPPER(country)` is evaluated, filters still run, so selectivity is the same, and the source still reads the columns the query uses. Producer-to-Flink latency leaves out only the cost of writing the columns. (Flink's planner would drop the columns the sink doesn't write, and with them the expressions and source columns behind them, so Dimster passes them to the emit-time function, which ignores them.)
 
 The consumed bytes rate falls to the size of the header per record. Selectivity and end-to-end latency are measured as before.
 
@@ -284,13 +284,14 @@ The consumed rate is the output rate. With a filter it is below the publish rate
 
 In drain-backlog mode the backlog builds on the input topics while no Flink job is running. When the backlog is built, the consumers start on the (still empty) output topics, then the Flink job starts. The drain clock starts when the job is running. The drain time is how long Flink takes to process the backlog plus how long the consumers take to read Flink's output.
 
-Completion counts one output record per input record, so **drain-backlog needs a non-filtering query** (projections and transformations). With a filter, the expected count is never reached and the drain runs until `drainTimeoutMinutes`. This isn't validated.
+Completion counts one output record per input record. A filtering query never reaches that count, so for filtered drains set `drainBacklogConfig.drainIdleSeconds`: the drain then ends once no output record has reached the consumers for that long, at the last one received. See [Filtered drains](../modes/drain-backlog.md#filtered-drains), including what a filter that drops the end of the input leaves out of the drain time. Without it, a filtered drain runs until `drainTimeoutMinutes`.
 
 ## Limitations
 
 - No aggregations or joins: one input topic per pipeline and at most one output row per input row. Flink rejects updating queries (such as a `GROUP BY`) when the job is submitted.
 - Run and drain-backlog modes only. Explore and correctness reject a `flink` block.
-- A generated dataset is required; the payload dataset can't be used.
+- An AVRO or JSON dataset is required: the default payload dataset can't be used.
+- Consumers don't decode Flink's output into rows (`dimster.decode` is ignored), because it has the query's columns rather than the dataset's fields. They read only the header, as with `dimster.decode: false`.
 - Only a Flink cluster deployed by Dimster is supported.
 - The Flink version is fixed by the runner jar Dimster ships: Flink 2.2.1 with Kafka connector 5.0.0-2.2. A custom `flink.image` must be the same Flink minor version.
 - `flink` can't be changed with `dimster run --modify`.

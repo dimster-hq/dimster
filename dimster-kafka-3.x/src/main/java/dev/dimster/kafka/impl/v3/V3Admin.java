@@ -6,6 +6,7 @@ import dev.dimster.spi.kafka.RawAdmin;
 import dev.dimster.spi.kafka.ShareGroupInfo;
 import dev.dimster.spi.kafka.ShareGroupOffsetInfo;
 import org.apache.kafka.clients.admin.AdminClient;
+import org.apache.kafka.clients.admin.ListConsumerGroupOffsetsSpec;
 import org.apache.kafka.clients.admin.ListOffsetsResult;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.admin.OffsetSpec;
@@ -83,6 +84,20 @@ public class V3Admin implements RawAdmin {
     public Map<TopicPartition, OffsetAndMetadata> committedOffsets(String groupId) {
         return unwrap(() -> admin.listConsumerGroupOffsets(groupId)
                 .partitionsToOffsetAndMetadata()
+                .get(ADMIN_OP_TIMEOUT_SECONDS, TimeUnit.SECONDS));
+    }
+
+    @Override
+    public Map<String, Map<TopicPartition, OffsetAndMetadata>> committedOffsets(Collection<String> groupIds) {
+        if (groupIds.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, ListConsumerGroupOffsetsSpec> specs = new LinkedHashMap<>(groupIds.size());
+        for (String groupId : groupIds) {
+            specs.putIfAbsent(groupId, new ListConsumerGroupOffsetsSpec());
+        }
+        return unwrap(() -> admin.listConsumerGroupOffsets(specs)
+                .all()
                 .get(ADMIN_OP_TIMEOUT_SECONDS, TimeUnit.SECONDS));
     }
 
@@ -177,6 +192,11 @@ public class V3Admin implements RawAdmin {
 
     @Override
     public Map<TopicPartition, Long> shareGroupLag(String groupId) {
+        throw new UnsupportedOperationException(SHARE_NOT_SUPPORTED);
+    }
+
+    @Override
+    public Map<String, Map<TopicPartition, Long>> shareGroupLag(Collection<String> groupIds) {
         throw new UnsupportedOperationException(SHARE_NOT_SUPPORTED);
     }
 

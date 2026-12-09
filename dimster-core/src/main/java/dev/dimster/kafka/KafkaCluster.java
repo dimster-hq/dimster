@@ -5,7 +5,9 @@ import java.util.regex.Pattern;
 
 import dev.dimster.spi.kafka.GroupKind;
 import dev.dimster.spi.kafka.RawAdmin;
+import dev.dimster.utils.CoordinatorLog;
 import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.TopicPartition;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -128,16 +130,25 @@ public class KafkaCluster implements AutoCloseable {
         return tag == null ? PERSISTENT_TOPIC_PREFIX : PERSISTENT_TOPIC_PREFIX + "-" + tag;
     }
 
-    public void deleteTestTopics() {
-        deleteTestTopics(Set.of());
+    /** Counts of groups deleted by {@link #deleteTestGroups()}. */
+    public record DeletedGroups(int consumerGroups, int shareGroups) {
+        public int total() {
+            return consumerGroups + shareGroups;
+        }
+    }
+
+    public int deleteTestTopics() {
+        return deleteTestTopics(Set.of());
     }
 
     /**
      * Deletes every test topic this cluster's tag owns ({@link #ownsTopic})
      * except those in {@code keep}, e.g. a drain-backlog backlog that the next
      * test point reuses. Other tags' topics on a shared cluster are untouched.
+     *
+     * @return number of topics deleted
      */
-    public void deleteTestTopics(Set<String> keep) {
+    public int deleteTestTopics(Set<String> keep) {
         try {
             Set<String> topics = new HashSet<>();
             for (String name : admin.listTopicNames()) {
@@ -147,12 +158,14 @@ public class KafkaCluster implements AutoCloseable {
                 }
             }
             if (!topics.isEmpty()) {
-                log.info("Deleting {} existing test topics", topics.size());
+                log.debug("Deleting {} existing test topics", topics.size());
                 admin.deleteTopics(topics);
                 // Allow metadata propagation before creating new topics
                 Thread.sleep(2000);
+                return topics.size();
             } else {
-                log.info("No test topics to delete");
+                log.debug("No test topics to delete");
+                return 0;
             }
         } catch (Throwable t) {
             throw new RuntimeException("Failed to delete test topics", t);
@@ -163,12 +176,12 @@ public class KafkaCluster implements AutoCloseable {
     public void deleteTopics(Collection<String> topics) {
         if (topics.isEmpty()) return;
         try {
-            log.info("Deleting {} topic(s): {}", topics.size(), topics);
+            log.info("    Deleting {}", CoordinatorLog.summarizeTopics(topics));
             admin.deleteTopics(new HashSet<>(topics));
             // Allow metadata propagation before creating topics of the same name
             Thread.sleep(2000);
         } catch (Throwable t) {
-            throw new RuntimeException("Failed to delete topics " + topics, t);
+            throw new RuntimeException("Failed to delete topics " + CoordinatorLog.compactTopics(topics), t);
         }
     }
 
@@ -206,12 +219,13 @@ public class KafkaCluster implements AutoCloseable {
     }
 
     /** Deletes the consumer and share groups this cluster's tag owns ({@link #ownsGroup}). */
-    public void deleteTestGroups() {
-        deleteTestConsumerGroups();
-        deleteTestShareGroups();
+    public DeletedGroups deleteTestGroups() {
+        int consumerGroups = deleteTestConsumerGroups();
+        int shareGroups = deleteTestShareGroups();
+        return new DeletedGroups(consumerGroups, shareGroups);
     }
 
-    private void deleteTestConsumerGroups() {
+    private int deleteTestConsumerGroups() {
         try {
             List<String> groupIds = new ArrayList<>();
             for (var groupId : admin.listGroupIds(GroupKind.CLASSIC_OR_CONSUMER)) {
@@ -220,15 +234,18 @@ public class KafkaCluster implements AutoCloseable {
                 }
             }
             if (!groupIds.isEmpty()) {
-                log.info("Deleting {} test consumer group(s)", groupIds.size());
+                log.debug("Deleting {} test consumer group(s)", groupIds.size());
                 admin.deleteConsumerGroups(groupIds);
+                return groupIds.size();
             }
+            return 0;
         } catch (Exception e) {
-            log.warn("Failed to delete test consumer groups: {}", e.getMessage());
+            log.warn("    Failed to delete test consumer groups: {}", e.getMessage());
+            return 0;
         }
     }
 
-    private void deleteTestShareGroups() {
+    private int deleteTestShareGroups() {
         try {
             // On builds without share-group support, listGroupIds(SHARE) returns
             // an empty set, so this whole method is a no-op without throwing.
@@ -239,11 +256,14 @@ public class KafkaCluster implements AutoCloseable {
                 }
             }
             if (!groupIds.isEmpty()) {
-                log.info("Deleting {} test share group(s)", groupIds.size());
+                log.debug("Deleting {} test share group(s)", groupIds.size());
                 admin.deleteShareGroups(groupIds);
+                return groupIds.size();
             }
+            return 0;
         } catch (Exception e) {
-            log.warn("Failed to delete test share groups: {}", e.getMessage());
+            log.warn("    Failed to delete test share groups: {}", e.getMessage());
+            return 0;
         }
     }
 
@@ -255,26 +275,81 @@ public class KafkaCluster implements AutoCloseable {
      */
     public Map<TopicPartition, Long> getConsumerGroupLag(String groupName) {
         try {
-            var committedOffsets = admin.committedOffsets(groupName);
-            if (committedOffsets == null || committedOffsets.isEmpty()) {
-                return Map.of();
-            }
-
-            Map<TopicPartition, Long> endOffsets = admin.endOffsets(committedOffsets.keySet());
-
-            // Compute lag = logEndOffset - committedOffset
-            var lag = new LinkedHashMap<TopicPartition, Long>();
-            for (var entry : committedOffsets.entrySet()) {
-                TopicPartition tp = entry.getKey();
-                long committed = entry.getValue() != null ? entry.getValue().offset() : 0;
-                long endOffset = endOffsets.containsKey(tp) ? endOffsets.get(tp) : 0;
-                lag.put(tp, Math.max(0, endOffset - committed));
-            }
-            return lag;
+            return consumerGroupLag(groupName);
         } catch (Exception e) {
             log.warn("Failed to query consumer group lag for {}: {}", groupName, e.getMessage());
             return Map.of();
         }
+    }
+
+    /** Per-partition lag of a consumer group (LogEndOffset - CommittedOffset); throws on error. */
+    private Map<TopicPartition, Long> consumerGroupLag(String groupName) {
+        var committedOffsets = admin.committedOffsets(groupName);
+        if (committedOffsets == null || committedOffsets.isEmpty()) {
+            return Map.of();
+        }
+
+        Map<TopicPartition, Long> endOffsets = admin.endOffsets(committedOffsets.keySet());
+
+        var lag = new LinkedHashMap<TopicPartition, Long>();
+        for (var entry : committedOffsets.entrySet()) {
+            TopicPartition tp = entry.getKey();
+            long committed = entry.getValue() != null ? entry.getValue().offset() : 0;
+            long endOffset = endOffsets.containsKey(tp) ? endOffsets.get(tp) : 0;
+            lag.put(tp, Math.max(0, endOffset - committed));
+        }
+        return lag;
+    }
+
+    /**
+     * Total lag summed across the given groups and all their partitions.
+     * Unlike {@link #getConsumerGroupLag} and {@link #getShareGroupLag}, it
+     * throws if any query fails, so callers can tell a failure from no lag.
+     *
+     * <p>Uses batched multi-group admin queries and deduplicates partitions
+     * across groups before fetching end offsets so polling issues O(1) batched
+     * RPCs instead of O(G) serial offset/ListOffsets pairs.
+     */
+    public long totalGroupLag(Collection<String> groupNames, boolean shareGroups) {
+        if (groupNames.isEmpty()) {
+            return 0;
+        }
+        if (shareGroups) {
+            long total = 0;
+            for (Map<TopicPartition, Long> lagByPartition : admin.shareGroupLag(groupNames).values()) {
+                if (lagByPartition == null) {
+                    continue;
+                }
+                for (long lag : lagByPartition.values()) {
+                    total += lag;
+                }
+            }
+            return total;
+        }
+
+        Map<String, Map<TopicPartition, OffsetAndMetadata>> committedByGroup = admin.committedOffsets(groupNames);
+        Set<TopicPartition> allPartitions = new HashSet<>();
+        for (Map<TopicPartition, OffsetAndMetadata> committed : committedByGroup.values()) {
+            if (committed != null && !committed.isEmpty()) {
+                allPartitions.addAll(committed.keySet());
+            }
+        }
+        if (allPartitions.isEmpty()) {
+            return 0;
+        }
+        Map<TopicPartition, Long> endOffsets = admin.endOffsets(allPartitions);
+        long total = 0;
+        for (Map<TopicPartition, OffsetAndMetadata> committed : committedByGroup.values()) {
+            if (committed == null || committed.isEmpty()) {
+                continue;
+            }
+            for (var entry : committed.entrySet()) {
+                long committedOffset = entry.getValue() != null ? entry.getValue().offset() : 0;
+                long endOffset = endOffsets.getOrDefault(entry.getKey(), 0L);
+                total += Math.max(0L, endOffset - committedOffset);
+            }
+        }
+        return total;
     }
 
     /**
@@ -332,19 +407,20 @@ public class KafkaCluster implements AutoCloseable {
         Set<String> topicSet = new HashSet<>(topics);
         PartitionHealth health = PartitionHealth.assess(admin.describePartitions(topicSet));
         if (health.settled()) {
-            log.info("Cluster settled: {}", health);
+            log.info("    Cluster settled ({} healthy)", CoordinatorLog.plural(health.partitions(), "partition"));
             return;
         }
-        log.info("Waiting for the cluster to settle: {}", health);
+        log.info("    Waiting for cluster to settle: {}", health);
         while (true) {
             if (!health.notPreferred().isEmpty()) {
-                log.info("Electing preferred leaders for {} partition(s)", health.notPreferred().size());
+                log.info("    Electing preferred leaders for {}",
+                        CoordinatorLog.plural(health.notPreferred().size(), "partition"));
                 admin.electPreferredLeaders(health.notPreferred());
             }
             dev.dimster.utils.Sleeper.sleepOrStop(stopRequested, 2000, true);
             health = PartitionHealth.assess(admin.describePartitions(topicSet));
             if (health.settled()) {
-                log.info("Cluster settled: {}", health);
+                log.info("    Cluster settled ({} healthy)", CoordinatorLog.plural(health.partitions(), "partition"));
                 return;
             }
             if (System.nanoTime() >= deadline) {

@@ -114,6 +114,27 @@ fn workload_uses_flink(content: &str) -> bool {
             .is_some_and(|scenarios| scenarios.iter().any(has_flink))
 }
 
+/// Formats the configured worker assignment for CLI startup output, or returns
+/// `None` when the env leaves assignment unset (coordinator defaults to mixed).
+fn format_worker_assignment(
+    mode: Option<&str>,
+    ratio: Option<&str>,
+    producers: Option<u32>,
+    consumers: Option<u32>,
+) -> Option<String> {
+    let mode = mode?;
+    if matches!(mode, "separated" | "ensemble") {
+        let detail = match (producers, consumers, ratio) {
+            (Some(p), Some(c), _) => format!("{} producer, {} consumer", p, c),
+            (_, _, Some(r)) => format!("ratio {}", r),
+            _ => "1:1 default".to_string(),
+        };
+        Some(format!("{} ({})", mode, detail))
+    } else {
+        Some(mode.to_string())
+    }
+}
+
 pub struct RunArgs {
     pub mode: String,
     pub kafka_config: Option<String>,
@@ -276,6 +297,14 @@ pub fn run(
         bail!("No worker pods found. Run 'dimster deploy' first.");
     }
     println!("    Found {} worker(s)", workers.len());
+    if let Some(summary) = format_worker_assignment(
+        args.worker_assignment.as_deref(),
+        args.worker_ratio.as_deref(),
+        args.producer_workers,
+        args.consumer_workers,
+    ) {
+        println!("    Worker assignment: {}", summary);
+    }
 
     // Discover the broker count once. Reused below for both the PLAINTEXT
     // bootstrap list and (when TLS is on) the SSL bootstrap list, so we
@@ -974,13 +1003,19 @@ pub fn stream_and_wait(kubectl: &Kubectl, coord_pod: &str, stop: Arc<AtomicBool>
     let ctx = std::env::var("DIMSTER_K8S_CONTEXT").ok();
 
     loop {
+        // Give each fresh `kubectl logs -f` attachment a full stall-grace window
+        // so a previous stall cannot immediately kill the new child before it
+        // connects and delivers its first line.
+        let attach_time = Instant::now();
+        monitor.reset_for_reattach(attach_time);
+
         let since_arg = format!("--since-time={}", format_system_time_utc(log_since));
         let mut log_child = kubectl.spawn(&["logs", "-f", coord_pod, &since_arg])?;
         let log_pid = log_child.id();
         let (log_rx, reader_handle) = spawn_log_reader(&mut log_child)?;
 
-        let mut last_status_poll = Instant::now() - STREAM_STATUS_POLL_INTERVAL;
-        let mut last_file_size_poll = Instant::now() - STREAM_FILE_SIZE_POLL_INTERVAL;
+        let mut last_status_poll = attach_time - STREAM_STATUS_POLL_INTERVAL;
+        let mut last_file_size_poll = attach_time;
         let mut terminal_deadline: Option<Instant> = None;
 
         loop {
@@ -1094,6 +1129,15 @@ impl LogTailMonitor {
     }
 
     fn record_live_line(&mut self, now: Instant) {
+        self.last_live_line_at = now;
+        self.unstreamed_growth_seen_at = None;
+    }
+
+    /// Resets stall state when attaching a fresh `kubectl logs -f` stream so
+    /// the new stream gets a full `stall_grace` window before it can be marked
+    /// stalled again. Preserves `last_observed_file_size` so continued file
+    /// growth after reattach is still detected on subsequent polls.
+    fn reset_for_reattach(&mut self, now: Instant) {
         self.last_live_line_at = now;
         self.unstreamed_growth_seen_at = None;
     }
@@ -1491,6 +1535,58 @@ mod tests {
     }
 
     #[test]
+    fn run_request_serializes_worker_assignment_fields_for_coordinator() {
+        // Wire field names must match Java RunRequest(topology, workerRatio,
+        // producerWorkers, consumerWorkers).
+        let explicit = RunRequest {
+            mode: "drain-backlog".into(),
+            worker_assignment: Some("separated".into()),
+            producer_workers: Some(1),
+            consumer_workers: Some(1),
+            ..Default::default()
+        };
+        let json: serde_json::Value = serde_json::to_value(&explicit).unwrap();
+        assert_eq!(json["mode"], "drain-backlog");
+        assert_eq!(json["topology"], "separated");
+        assert_eq!(json["producerWorkers"], 1);
+        assert_eq!(json["consumerWorkers"], 1);
+        assert!(json.get("workerRatio").is_none());
+
+        let ratio = RunRequest {
+            mode: "explore".into(),
+            worker_assignment: Some("separated".into()),
+            worker_ratio: Some("1:2".into()),
+            ..Default::default()
+        };
+        let ratio_json: serde_json::Value = serde_json::to_value(&ratio).unwrap();
+        assert_eq!(ratio_json["topology"], "separated");
+        assert_eq!(ratio_json["workerRatio"], "1:2");
+        assert!(ratio_json.get("producerWorkers").is_none());
+        assert!(ratio_json.get("consumerWorkers").is_none());
+    }
+
+    #[test]
+    fn format_worker_assignment_describes_active_mode() {
+        assert_eq!(format_worker_assignment(None, None, None, None), None);
+        assert_eq!(
+            format_worker_assignment(Some("mixed"), None, None, None).as_deref(),
+            Some("mixed")
+        );
+        assert_eq!(
+            format_worker_assignment(Some("separated"), None, Some(1), Some(1)).as_deref(),
+            Some("separated (1 producer, 1 consumer)")
+        );
+        assert_eq!(
+            format_worker_assignment(Some("separated"), Some("1:2"), None, None).as_deref(),
+            Some("separated (ratio 1:2)")
+        );
+        assert_eq!(
+            format_worker_assignment(Some("separated"), None, None, None).as_deref(),
+            Some("separated (1:1 default)")
+        );
+    }
+
+    #[test]
     fn detects_flink_in_base_or_scenarios() {
         assert!(workload_uses_flink(
             "baseWorkload:\n  flink:\n    sql: SELECT * FROM source\n"
@@ -1589,6 +1685,28 @@ mod tests {
         monitor.record_live_line(start + Duration::from_secs(20));
 
         assert!(!monitor.observe_file_size(120, start + Duration::from_secs(85)));
+    }
+
+    #[test]
+    fn log_tail_monitor_reattach_gives_fresh_grace_window_and_detects_subsequent_stall() {
+        let start = Instant::now();
+        let mut monitor = LogTailMonitor::new(start, Duration::from_secs(60));
+
+        // Initial stall triggers reattach at t=60s.
+        assert!(!monitor.observe_file_size(100, start + Duration::from_secs(5)));
+        assert!(!monitor.observe_file_size(120, start + Duration::from_secs(10)));
+        assert!(monitor.observe_file_size(120, start + Duration::from_secs(60)));
+
+        // After reattaching at t=61s, immediate polls must NOT re-trigger a stall
+        // before the new `kubectl logs -f` stream has a full grace window.
+        let reattach = start + Duration::from_secs(61);
+        monitor.reset_for_reattach(reattach);
+        assert!(!monitor.observe_file_size(120, reattach + Duration::from_millis(250)));
+        // Continued file growth is still detected via the preserved size baseline,
+        // but only triggers a stall once a full 60s grace elapses after reattach.
+        assert!(!monitor.observe_file_size(140, reattach + Duration::from_secs(5)));
+        assert!(!monitor.observe_file_size(160, reattach + Duration::from_secs(59)));
+        assert!(monitor.observe_file_size(160, reattach + Duration::from_secs(60)));
     }
 
     #[test]

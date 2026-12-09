@@ -88,7 +88,7 @@ These fields define the default test parameters. Each field can be overridden pe
 | `randomBytesRatio` | double | `0.5` | Fraction of each generated payload that is random (0.0 to 1.0); the rest is zeros, which controls compressibility. |
 | `randomizedPayloadPoolSize` | integer | `100` | Number of distinct generated payloads, sampled uniformly. Every producer draws from the same payloads. |
 | `payloadFile` | string | _(unset)_ | Path to a payload file of exactly `messageSize` bytes, sent as every payload (its first byte is replaced by the header). Required when `useRandomizedPayloads` is `false`; otherwise ignored. |
-| `dataset` | object | _(unset)_ | Optional generated dataset. When set, producers send schema-encoded rows (Avro or JSON) generated from a preset or inline column definitions instead of the payload dataset. See [Generated Datasets](#generated-datasets). |
+| `dataset` | object | _(unset)_ | Optional generated dataset. When set, producers send schema-encoded rows (Avro or JSON) generated from a preset or inline field definitions instead of the payload dataset. See [Generated Datasets](#generated-datasets). |
 | `flink` | object | _(unset)_ | Optional Flink SQL stage between producers and consumers (run and drain-backlog modes). Requires a `dataset`. See [Flink SQL Stage](#flink-sql-stage). |
 | `messageDistributor` | enum | `NO_KEY` | Message distribution strategy. See [Message Distributor Types](#message-distributor-types).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `messageDistributorSkew` | double | `1.0` | Zipf exponent used by `KEY_ZIPF` and `PARTITION_ZIPF`. Higher values produce a steeper, more skewed distribution. Ignored by other strategies.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
@@ -166,7 +166,7 @@ The message distributor controls how each producer record is routed to a partiti
 | `KEY_ROUND_ROBIN` | Cycle through a pool of 10,000 pre-generated keys in round-robin order. Each key always hashes to the same partition, so partition load depends on how evenly the partitioner distributes the key space. Provides a stable, repeatable distribution across runs. |
 | `RANDOM_NANO` | Pick a random key from the pool on each send using `System.nanoTime()`. Produces a roughly uniform partition distribution through the hash partitioner, but with more randomness per-message than `KEY_ROUND_ROBIN`. |
 | `KEY_ZIPF` | Pick a key from the pool with a Zipf-distributed index. A small subset of keys is produced far more often than the rest, leading to hot partitions through the broker's hash partitioner. The resulting partition skew depends on how keys happen to hash — it's realistic but not fully deterministic. Skew controlled by `messageDistributorSkew`. |
-| `KEY_COLUMN` | Use the value of the dataset's `keyColumn` as the record key, so key and partition skew follow that column's distribution (for example a Zipf-distributed `user_id`). Requires a `dataset` with a `keyColumn`, and a `keyColumn` requires this distributor. |
+| `KEY_FIELD` | Use the value of the dataset's `keyField` as the record key, so key and partition skew follow that field's distribution (for example a Zipf-distributed `user_id`). Requires a `dataset` with a `keyField`, and a `keyField` requires this distributor. |
 
 #### Partition-targeted strategies
 
@@ -193,22 +193,22 @@ Two notes when picking a value:
 
 ### Generated Datasets
 
-`dataset` replaces the default payload dataset (opaque random bytes) with generated rows that look like real data, for comparing record formats and measuring compression. The concepts (how values, cardinality and skew are generated) are described in [Data Generation](../concepts/data-generation.md), which also has [column recipes](../concepts/data-generation.md#column-recipes) for common cases (number ranges, fixed value sets, dates, names, text); this section lists the fields.
+`dataset` replaces the default payload dataset (opaque random bytes) with generated rows that look like real data, for comparing record formats and measuring compression. The concepts (how values, cardinality and skew are generated) are described in [Data Generation](../concepts/data-generation.md), which also has [field recipes](../concepts/data-generation.md#field-recipes) for common cases (number ranges, fixed value sets, dates, names, text); this section lists the fields.
 
 ```yaml
 baseWorkload:
-  messageDistributor: KEY_COLUMN
+  messageDistributor: KEY_FIELD
   dataset:
-    preset: clicks          # clicks | orders | taxi, optional
+    preset: clicks          # clicks | orders | taxi | wide50, optional
     format: AVRO            # AVRO (default) | JSON
     seed: 42                # default 0
-    keyColumn: user_id      # optional; requires messageDistributor KEY_COLUMN
-    columns:                # optional; merged onto the preset's columns by name
+    keyField: user_id      # optional; requires messageDistributor KEY_FIELD
+    fields:                # optional; merged onto the preset's fields by name
       country: {cardinality: 20}
       coupon:  {type: STRING, kind: ALPHANUMERIC, length: [8, 8], cardinality: 500, nullRate: 0.9}
 ```
 
-Every record has the schema `{_dimster: bytes, <columns>...}`. The `_dimster` field is Dimster's own header: the message type (normal, probe or correctness), plus the producer id, sequence and CRC in correctness mode. Dimster writes and reads it; it is never a dataset column, and column names starting with `_dimster` are rejected.
+Every record has the schema `{_dimster: bytes, <fields>...}`. The `_dimster` field is Dimster's own header: the message type (normal, probe or correctness), plus the producer id, sequence and CRC in correctness mode. Dimster writes and reads it; it is never a dataset field, and field names starting with `_dimster` are rejected.
 
 Without a `dataset`, every record still has a schema: the payload dataset, `{_dimster: bytes, payload: bytes}`, in RAW encoding (the header bytes, then the payload bytes, with no framing). The payload is `messageSize - 1` bytes built from `useRandomizedPayloads`, `randomBytesRatio`, `randomizedPayloadPoolSize` and `payloadFile`, so normal records are exactly `messageSize` bytes. Correctness records are larger by the extra header bytes (21, or 25 with a CRC), since the header precedes the payload. Results report this dataset as preset `payload`, format `RAW`.
 
@@ -216,46 +216,46 @@ Without a `dataset`, every record still has a schema: the payload dataset, `{_di
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `preset` | string | _(unset)_ | A built-in dataset: `clicks` (web clickstream events, 12 columns), `orders` (e-commerce orders with customer names, emails and addresses, 15 columns) or `taxi` (trips shaped like NYC TLC yellow-taxi records, 19 columns). Each is defined in `dimster-core/src/main/resources/datagen/presets/<preset>.yaml`, which lists its columns; see [Where presets are defined](../concepts/data-generation.md#where-presets-are-defined). |
-| `format` | enum | `AVRO` | Record encoding. `AVRO` is Avro binary encoding of the schema above (nullable columns are `["null", T]` unions); `JSON` is a compact JSON object with `_dimster` as its first member, in lowercase hex. |
-| `seed` | long | `0` | Seed for value generation. With the same seed, each column maps the same rank to the same value on every producer and in every run. |
-| `keyColumn` | string | _(unset)_ | Column whose value becomes the record key. Requires `messageDistributor: KEY_COLUMN`. |
-| `columns` | map | _(unset)_ | Column definitions in schema order, keyed by column name (`[A-Za-z_][A-Za-z0-9_]*`). A column that matches a preset column overrides it field by field; other columns are appended. |
+| `preset` | string | _(unset)_ | A built-in dataset: `clicks` (web clickstream events, 12 fields), `orders` (e-commerce orders with customer names, emails and addresses, 15 fields) `taxi` (trips shaped like NYC TLC yellow-taxi records, 19 fields) or `wide50` (a synthetic wide table for measuring partial reads, 50 fields grouped by width). Each is defined in `dimster-core/src/main/resources/datagen/presets/<preset>.yaml`, which lists its fields; see [Where presets are defined](../concepts/data-generation.md#where-presets-are-defined). |
+| `format` | enum | `AVRO` | Record encoding. `AVRO` is Avro binary encoding of the schema above (nullable fields are `["null", T]` unions); `JSON` is a compact JSON object with `_dimster` as its first member, in lowercase hex. Both are sent as opaque bytes, and consumers decode them unless `dimster.decode: false`. See [Where records are encoded](../concepts/data-generation.md#where-records-are-encoded). |
+| `seed` | long | `0` | Seed for value generation. With the same seed, each field maps the same rank to the same value on every producer and in every run. |
+| `keyField` | string | _(unset)_ | Field whose value becomes the record key. Requires `messageDistributor: KEY_FIELD`. |
+| `fields` | map | _(unset)_ | Field definitions in schema order, keyed by field name (`[A-Za-z_][A-Za-z0-9_]*`). A field that matches a preset field overrides it property by property; other fields are appended. |
 
-#### Overriding Preset Columns
+#### Overriding Preset Fields
 
-`columns` merges onto the preset rather than replacing it:
+`fields` merges onto the preset rather than replacing it:
 
-- A column whose name matches a preset column overrides only the fields it sets; its other fields are inherited from the preset, and it keeps its position.
-- A column with a new name is appended after the preset's columns, in workload order.
-- Preset columns that `columns` doesn't mention are kept as they are.
+- A field whose name matches a preset field overrides only the fields it sets; its other fields are inherited from the preset, and it keeps its position.
+- A field with a new name is appended after the preset's fields, in workload order.
+- Preset fields that `fields` doesn't mention are kept as they are.
 
 For example, `orders` defines `customer_id: {type: LONG, min: 1, max: 9999999, cardinality: 200000, distribution: ZIPF, skew: 0.7}`. With
 
 ```yaml
 dataset:
   preset: orders
-  columns:
+  fields:
     customer_id: {cardinality: 1000}                            # override one field
-    coupon: {type: STRING, kind: ALPHANUMERIC, length: [8, 8]}  # new column, appended
+    coupon: {type: STRING, kind: ALPHANUMERIC, length: [8, 8]}  # new field, appended
 ```
 
-`customer_id` becomes `{type: LONG, min: 1, max: 9999999, cardinality: 1000, distribution: ZIPF, skew: 0.7}`, every other `orders` column is unchanged, and `coupon` is the last column.
+`customer_id` becomes `{type: LONG, min: 1, max: 9999999, cardinality: 1000, distribution: ZIPF, skew: 0.7}`, every other `orders` field is unchanged, and `coupon` is the last field.
 
 Because overrides merge:
 
-- A preset column can't be removed, and an inherited field can't be cleared, only given another value. To leave out preset columns, omit `preset` and define every column inline; the preset's file (see [Where presets are defined](../concepts/data-generation.md#where-presets-are-defined)) is a starting point to copy.
-- Changing a column's `type` keeps its other inherited fields. Fields that don't apply to the new type are rejected with an error naming the column and field, so define a differently named column instead.
+- A preset field can't be removed, and an inherited field can't be cleared, only given another value. To leave out preset fields, omit `preset` and define every field inline; the preset's file (see [Where presets are defined](../concepts/data-generation.md#where-presets-are-defined)) is a starting point to copy.
+- Changing a field's `type` keeps its other inherited fields. Fields that don't apply to the new type are rejected with an error naming the field and field, so define a differently named field instead.
 - Each element of a scenario's `dataset` list is a complete dataset definition: it merges onto its own `preset`, not onto `baseWorkload.dataset`.
 
-#### Column Fields
+#### Field Properties
 
 | Field | Applies to | Default | Description |
 |-------|------------|---------|-------------|
 | `type` | all | _(required)_ | `LONG`, `INT`, `DOUBLE`, `BOOLEAN`, `STRING`, `TIMESTAMP` (wall-clock epoch milliseconds), `SEQUENCE` (a per-producer counter, unique within a topic) or `BYTES` (opaque bytes: a random prefix followed by zeros; Avro `bytes`, lowercase hex in JSON). |
 | `cardinality` | `LONG`, `INT`, `STRING`, `BYTES` | see description | Number of distinct values. For numbers, unset means a range (see `min`/`max`). For strings, unset means the whole dictionary for dictionary kinds and unbounded (a fresh value per row) otherwise. For bytes, unset means unbounded. |
 | `distribution` | `LONG`, `INT`, `DOUBLE`, `STRING`, `BYTES` | `UNIFORM` | `UNIFORM`; `ZIPF` (categorical only: rank 0 is the most frequent, see `skew`); or `NORMAL` (ranges only: mean at the midpoint, standard deviation of a sixth of the range, clamped). Which types accept which: see [Distributions](#distributions). |
-| `skew` | `ZIPF` columns | `1.0` | Zipf exponent: 0 is uniform, 1 is classic Zipf, 2 and above concentrate heavily on the first values. |
+| `skew` | `ZIPF` fields | `1.0` | Zipf exponent: 0 is uniform, 1 is classic Zipf, 2 and above concentrate heavily on the first values. |
 | `min`, `max` | `LONG`, `INT`, `DOUBLE` | `0`, type maximum (`DOUBLE`: `0`, `1`) | The value range. For categorical integers, the domain the values are drawn from. |
 | `scramble` | `LONG`, `INT` | `true` | Categorical integers: map ranks to pseudo-random values in `[min, max]` (true) or to `min + rank` (false, which makes the most frequent values the smallest). |
 | `scale` | `DOUBLE` | _(no rounding)_ | Number of decimal places to round to, such as `2` for money. |
@@ -266,7 +266,7 @@ Because overrides merge:
 | `words` | `SENTENCE` | `[5, 15]` | `[min, max]` number of words. |
 | `trueRate` | `BOOLEAN` | `0.5` | Probability of `true`. |
 | `jitterMs` | `TIMESTAMP` | `0` | Values are the current time minus a uniform random `[0, jitterMs]`. |
-| `nullRate` | all | `0` | Probability that a value is null. A nonzero rate makes the column nullable. |
+| `nullRate` | all | `0` | Probability that a value is null. A nonzero rate makes the field nullable. |
 | `runLength` | all | `1` | Hold each sampled value for this many consecutive rows on a producer. Clusters values within batches, which affects compression and batch-level min/max skipping. |
 
 #### Distributions
@@ -274,12 +274,12 @@ Because overrides merge:
 `distribution` is one of three values:
 
 - `UNIFORM` (the default): every value, or every rank, equally likely.
-- `ZIPF`: for categorical columns, those with a `cardinality`. Rank 0 is the most frequent, and rank `k` has probability proportional to `1 / (k + 1)^skew` (see `skew`). Cardinalities up to 2^31 - 1.
+- `ZIPF`: for categorical fields, those with a `cardinality`. Rank 0 is the most frequent, and rank `k` has probability proportional to `1 / (k + 1)^skew` (see `skew`). Cardinalities up to 2^31 - 1.
 - `NORMAL`: for ranges, numbers without a `cardinality`. The mean is the midpoint of `[min, max]` and the standard deviation a sixth of the range; values outside the range are clamped to it. The mean and spread can't be set separately.
 
-Which ones a column accepts depends on its type:
+Which ones a field accepts depends on its type:
 
-| Column | `UNIFORM` | `ZIPF` | `NORMAL` |
+| Field | `UNIFORM` | `ZIPF` | `NORMAL` |
 |---|---|---|---|
 | `LONG`, `INT` with `cardinality` | yes | yes | no |
 | `LONG`, `INT` without `cardinality` (a range) | yes | no (needs a `cardinality`) | yes |
@@ -291,7 +291,7 @@ Which ones a column accepts depends on its type:
 | `BOOLEAN` | not settable: use `trueRate` | | |
 | `TIMESTAMP`, `SEQUENCE` | not settable | | |
 
-A combination marked no or not settable is rejected with an error naming the column. Message keys and partitions have their own, separate distributions; see [Message Distributor Types](#message-distributor-types).
+A combination marked no or not settable is rejected with an error naming the field. Message keys and partitions have their own, separate distributions; see [Message Distributor Types](#message-distributor-types).
 
 Record sizes follow from the data, so `messageSize` does not apply. Dimster estimates the dataset's average record size from a sample of rows and uses it as the test point's `messageSize`, so that byte-based settings and figures (backlog sizes, explore MB/s) stay approximately right. The results also carry measured byte rates (`publishBytesRate`, `consumeBytesRate`) and `avgRecordBytes`, which the charts use when present.
 
@@ -316,7 +316,7 @@ baseWorkload:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `sql` | string | _(required)_ | A `SELECT` over the table `source` (the dataset's columns plus `_dimster`, `_dimster_key` and `_dimster_ts`). It must return `_dimster` and `_dimster_ts` unchanged; `SELECT *` keeps both. Returning `_dimster_key` keys the output records. Filters, projections and transformations only: no aggregations or joins. |
+| `sql` | string | _(required)_ | A `SELECT` over the table `source` (a column per dataset field, plus `_dimster`, `_dimster_key` and `_dimster_ts`). It must return `_dimster` and `_dimster_ts` unchanged; `SELECT *` keeps both. Returning `_dimster_key` keys the output records. Filters, projections and transformations only: no aggregations or joins. |
 | `parallelism` | integer | `1` | Parallelism of the job: of the query's operators, and of the source and sink unless they are set. |
 | `sourceParallelism` | integer | `parallelism` | Parallelism of the Kafka source (its `scan.parallelism`). Subtasks beyond the input partition count are idle. |
 | `sinkParallelism` | integer | `parallelism` | Parallelism of the Kafka sink (its `sink.parallelism`). |
@@ -371,7 +371,7 @@ Scenarios allow running multiple test variations from a single workload file. Ea
 | `messageSize` | list of integer | Override `messageSize` per test point. |
 | `producerRate` | list of integer | Override `producerRate` per test point. |
 | `producerRateSchedule` | list of object | Override `producerRateSchedule` per test point. |
-| `dataset` | list of object | Override `dataset` per test point. Each element is a whole dataset definition (preset, format, columns). Can't be combined with a `messageSize` list. |
+| `dataset` | list of object | Override `dataset` per test point. Each element is merged onto the base `dataset`: the properties it sets (`format`, `seed`, `keyField`) replace the base's, and its `fields` are merged onto the base's by name, property by property. An element that names a different `preset` is a whole dataset definition of its own. Can't be combined with a `messageSize` list. |
 | `messageDistributor` | list of enum | Override `messageDistributor` per test point. |
 | `messageDistributorSkew` | list of double | Override `messageDistributorSkew` per test point. |
 | `consumerType` | list of enum | Override `consumerType` per test point. |
@@ -664,14 +664,18 @@ Measures how quickly consumers can drain a pre-built backlog. The engine first b
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `backlogSizeGB` | double | `1` | Size of the backlog to build before draining, in GB. Supports fractions (e.g. `0.05` = 50 MB). |
+| `backlogSizeGB` | double | `1` | Size of the backlog to build before draining, in GB. Supports fractions (e.g. `0.05` = 50 MB). Ignored when `backlogMessages > 0`. |
+| `backlogMessages` | long | `0` | Target backlog size in messages (summed across consumer groups). When `> 0`, takes precedence over `backlogSizeGB`. Sweepable in scenarios; a scenario that sets `backlogSizeGB` without `backlogMessages` overrides any workload-level `backlogMessages`. |
 | `buildRate` | integer | `-1` | Producer rate while building the backlog. `-1` means use the `baseWorkload.producerRate`. |
 | `backlogProducerRate` | integer | `0` | Producer rate during the drain phase. `0` means producers are paused (pure consumer drain). |
 | `sampleRateMillis` | integer | `10000` | Stats sampling interval in milliseconds. |
 | `drainTimeoutMinutes` | integer | `0` | Maximum minutes to wait for the drain to complete. `0` means no timeout (wait indefinitely). |
+| `drainIdleSeconds` | integer | `0` | Also end the drain once no message has reached the consumers for this many seconds, dating its end back to the last message received. For drains through a filter, which never reach the expected record count. `0` disables it. Requires `backlogProducerRate: 0`. See [Filtered drains](../modes/drain-backlog.md#filtered-drains). |
 | `warmup` | boolean | `false` | Run each scenario's first test point once, unrecorded and without hooks, before the scenario, so its first recorded drain runs on warm JVMs. Also settable per scenario (`scenarios[].drainBacklogConfig.warmup`), but not sweepable. See [Warm-up](../modes/drain-backlog.md#warm-up). |
 | `reuseBacklog` | boolean | `false` | Build a backlog once and drain it again in each following test point that differs only in drain-side settings. Requires `backlogProducerRate: 0`. Workload-level only. See [Reusing a backlog](../modes/drain-backlog.md#reusing-a-backlog). |
 | `reuseTopic` | boolean | `false` | Keep each backlog on the cluster, in topics named from the env's topic tag and a hash of its build settings (`dimst-no-delete-<tag>-<hash>-NNNN`) that Dimster never deletes. Any later test point, workload or run with the same build settings drains them instead of building. Same requirements as `reuseBacklog`, and no transactional producers. Workload-level only. See [Keeping backlogs across workloads and runs](../modes/drain-backlog.md#keeping-backlogs-across-workloads-and-runs). |
+| `preBuildBacklogs` | boolean | `false` | Build every distinct backlog the workload needs upfront, before any warm-up or test point starts, so backlog building stays outside every scenario's measurement window. Requires `reuseBacklog: true` or `reuseTopic: true`. Workload-level only. See [Pre-building backlogs](../modes/drain-backlog.md#pre-building-backlogs). |
+| `preBuildBacklogCooldownSeconds` | integer | `60` | Seconds to wait after pre-building backlogs before starting warm-up or test points, so broker and worker activity from building settles first. Skipped when no backlog had to be built (e.g. all kept topics already existed under `reuseTopic`). `0` disables it. Workload-level only. |
 | `settleTimeoutMinutes` | integer | `10` | Before a drain that follows a `beforeDrain` hook or reuses a backlog, the maximum minutes to wait for every partition to have a full ISR and its preferred leader. Workload-level only. |
 
 ### Drain Backlog Mode Example

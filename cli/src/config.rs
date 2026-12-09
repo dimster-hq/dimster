@@ -356,6 +356,12 @@ pub struct Environment {
     /// multi-version refactor keep deploying the historical 4.2.0 image.
     #[serde(default)]
     pub kafka_client_version: Option<String>,
+    /// The dimster-kafka-X impl module to build against, instead of the one
+    /// `kafka_client_version` maps to: one of `KAFKA_FLAVORS` (`3.x`, `4.1`,
+    /// `4.2.0`). Useful for clients whose versions are not standard releases
+    /// (e.g. local snapshots), so the version is passed through as is.
+    #[serde(default)]
+    pub kafka_client_flavor: Option<String>,
     #[serde(default)]
     pub deploy: DeployMode,
     /// For `deploy: external-env`: the env hosting the Kafka cluster.
@@ -409,6 +415,12 @@ pub struct KafkaEnvConfig {
     /// Combined with `version` to form the full image reference, e.g. "apache/kafka:4.2.0".
     pub image: Option<String>,
     pub version: Option<String>,
+    /// True when `image:version` is an image built on this host rather than
+    /// one in a registry. Deploy then loads it into the env's local Kubernetes
+    /// distribution (see `distro`), the broker pods never pull it, and a
+    /// rebuilt image recreates the brokers.
+    #[serde(default)]
+    pub local_image: bool,
     pub pvc_size: Option<String>,
     pub pvc_storage_class: Option<String>,
     pub heap: Option<String>,
@@ -489,8 +501,9 @@ pub struct WorkersEnvConfig {
 }
 
 /// How producer and consumer instances are distributed across the worker
-/// pool. Lives under `workers.assignment` in the env config; consumed by
-/// the `run` command and forwarded to the coordinator.
+/// pool. Lives under `workers.assignment` in the env config; forwarded to
+/// the coordinator for `run`, `drain-backlog`, and `explore` (ignored by
+/// `correctness`, which co-locates producers and consumers per topic).
 #[derive(Debug, Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerAssignmentConfig {
@@ -502,6 +515,13 @@ pub struct WorkerAssignmentConfig {
     pub producers: Option<u32>,
     /// Explicit consumer worker count (alternative to `ratio`).
     pub consumers: Option<u32>,
+}
+
+impl WorkerAssignmentConfig {
+    /// Whether this assignment pins producers and consumers to disjoint worker pools.
+    pub fn is_separated(&self) -> bool {
+        matches!(self.mode.as_deref(), Some("separated" | "ensemble"))
+    }
 }
 
 #[derive(Debug, Deserialize, Default, Clone)]
@@ -674,12 +694,33 @@ impl Environment {
     /// `DEFAULT_KAFKA_VERSION` parsed otherwise. Errors on unsupported
     /// versions so typos surface at command time instead of as a confusing
     /// "image not found" later.
+    ///
+    /// `kafka_client_flavor`, if set, chooses the flavor, and the version is
+    /// passed through as is.
     pub fn kafka_flavor(&self) -> Result<(&'static str, &str)> {
         let version = self
             .kafka_client_version
             .as_deref()
             .unwrap_or(DEFAULT_KAFKA_VERSION);
-        parse_kafka_client_version(version)
+        let Some(requested) = self.kafka_client_flavor.as_deref() else {
+            return parse_kafka_client_version(version);
+        };
+        let flavor = KAFKA_FLAVORS
+            .iter()
+            .map(|&(_, _, _, flavor)| flavor)
+            .find(|&flavor| flavor == requested);
+        let Some(flavor) = flavor else {
+            let known: Vec<&str> = KAFKA_FLAVORS
+                .iter()
+                .map(|&(_, _, _, flavor)| flavor)
+                .collect();
+            bail!(
+                "Unknown kafka_client_flavor '{}'. Expected one of: {}",
+                requested,
+                known.join(", ")
+            );
+        };
+        Ok((flavor, version))
     }
 
     /// A minimal environment has no kafka, workers, or coordinator config
@@ -741,6 +782,16 @@ impl Environment {
             }
             crate::commands::flink::check_memory(flink, name)?;
         }
+        if let Some(kafka) = &self.kafka
+            && kafka.version.is_none()
+            && (kafka.image.is_some() || kafka.local_image)
+        {
+            bail!(
+                "Environment '{}' sets kafka.image or kafka.localImage but no kafka.version. \
+                 The image is deployed as <image>:<version>, so set kafka.version to its tag.",
+                name
+            );
+        }
         if let Some(cpu_manager) = &self.cpu_manager {
             if cpu_manager.policy == CpuManagerPolicy::None && cpu_manager.full_pcpus_only {
                 bail!(
@@ -750,8 +801,90 @@ impl Environment {
                 );
             }
         }
+        if let Some(assignment) = self.workers.as_ref().and_then(|w| w.assignment.as_ref()) {
+            validate_worker_assignment(name, assignment)?;
+        }
         Ok(())
     }
+}
+
+/// Validates `workers.assignment` so typos (such as `mode: separate`) or
+/// partial splits fail at config load instead of silently falling back to
+/// `mixed` or a default ratio on the coordinator.
+fn validate_worker_assignment(env_name: &str, assignment: &WorkerAssignmentConfig) -> Result<()> {
+    let mode = assignment.mode.as_deref().unwrap_or("mixed");
+    let is_separated = match mode {
+        "mixed" | "swarm" => false,
+        "separated" | "ensemble" => true,
+        other => bail!(
+            "Environment '{}' has invalid workers.assignment.mode '{}'. \
+             Expected 'mixed' or 'separated'.",
+            env_name,
+            other
+        ),
+    };
+
+    let has_ratio = assignment.ratio.is_some();
+    let has_producers = assignment.producers.is_some();
+    let has_consumers = assignment.consumers.is_some();
+
+    if !is_separated {
+        if has_ratio || has_producers || has_consumers {
+            bail!(
+                "Environment '{}' sets workers.assignment split options (ratio/producers/consumers) \
+                 but workers.assignment.mode is '{}'. Set mode: separated or remove the split fields.",
+                env_name,
+                mode
+            );
+        }
+        return Ok(());
+    }
+
+    if has_ratio && (has_producers || has_consumers) {
+        bail!(
+            "Environment '{}' sets both workers.assignment.ratio and producers/consumers. \
+             Use either ratio or producers + consumers, not both.",
+            env_name
+        );
+    }
+
+    if has_producers != has_consumers {
+        bail!(
+            "Environment '{}' must set both workers.assignment.producers and \
+             workers.assignment.consumers together.",
+            env_name
+        );
+    }
+
+    if let (Some(p), Some(c)) = (assignment.producers, assignment.consumers) {
+        if p == 0 || c == 0 {
+            bail!(
+                "Environment '{}' has workers.assignment.producers={} and consumers={}; \
+                 both must be >= 1.",
+                env_name,
+                p,
+                c
+            );
+        }
+    }
+
+    if let Some(ratio) = &assignment.ratio {
+        let valid = ratio
+            .split_once(':')
+            .filter(|(_, rhs)| !rhs.contains(':'))
+            .and_then(|(lhs, rhs)| Some((lhs.parse::<u32>().ok()?, rhs.parse::<u32>().ok()?)))
+            .is_some_and(|(p, c)| p >= 1 && c >= 1);
+        if !valid {
+            bail!(
+                "Environment '{}' has invalid workers.assignment.ratio '{}'. \
+                 Expected '<producers>:<consumers>' with positive integers (e.g. '1:2').",
+                env_name,
+                ratio
+            );
+        }
+    }
+
+    Ok(())
 }
 
 /// A topic tag becomes part of Kafka topic and group names
@@ -1462,6 +1595,47 @@ environments:
         }
     }
 
+    #[test]
+    fn kafka_image_needs_a_version() {
+        let parse = |yaml: &str| serde_yaml::from_str::<Environment>(yaml).unwrap();
+        assert!(parse("kafka: {image: kafka-custom}").validate("e").is_err());
+        assert!(parse("kafka: {localImage: true}").validate("e").is_err());
+        let local =
+            parse("kafka: {image: kafka-custom, version: 4.2.0-custom, localImage: true}");
+        local.validate("e").unwrap();
+        assert!(local.kafka.unwrap().local_image);
+        assert!(!parse("kafka: {version: 4.2.0}").kafka.unwrap().local_image);
+    }
+
+    /// An explicit flavor chooses the module whatever the version is called.
+    #[test]
+    fn kafka_client_flavor_overrides_the_version_mapping() {
+        let env = |flavor: Option<&str>, version: Option<&str>| Environment {
+            kafka_client_flavor: flavor.map(Into::into),
+            kafka_client_version: version.map(Into::into),
+            ..Default::default()
+        };
+        assert_eq!(
+            env(Some("4.2.0"), Some("4.3.0-SNAPSHOT"))
+                .kafka_flavor()
+                .unwrap(),
+            ("4.2.0", "4.3.0-SNAPSHOT")
+        );
+        // a release version can be built against an explicit flavor too
+        assert_eq!(
+            env(Some("4.1"), Some("4.2.0")).kafka_flavor().unwrap(),
+            ("4.1", "4.2.0")
+        );
+        assert_eq!(
+            env(Some("4.2.0"), None).kafka_flavor().unwrap(),
+            ("4.2.0", "4.2.0")
+        );
+        assert!(env(Some("5.0"), Some("5.0.0")).kafka_flavor().is_err());
+        // without a flavor, a non-release version fails
+        assert!(env(None, Some("4.3.0-SNAPSHOT")).kafka_flavor().is_err());
+        assert!(parse_kafka_client_version("4.5.0-SNAPSHOT").is_err());
+    }
+
     /// Future Kafka versions (beyond our highest flavor) automatically use
     /// the highest available flavor.
     #[test]
@@ -1837,5 +2011,74 @@ environments:
                 .and_then(|c| c.node_label.as_deref())
                 .is_none()
         );
+    }
+
+    #[test]
+    fn worker_assignment_accepts_valid_configs() {
+        for yaml in [
+            "workers:\n  assignment:\n    mode: mixed\n",
+            "workers:\n  assignment:\n    mode: separated\n",
+            "workers:\n  assignment:\n    mode: separated\n    ratio: '1:2'\n",
+            "workers:\n  assignment:\n    mode: separated\n    producers: 1\n    consumers: 1\n",
+            "workers:\n  assignment:\n    mode: ensemble\n    producers: 2\n    consumers: 3\n",
+            "workers:\n  assignment:\n    mode: swarm\n",
+        ] {
+            let env = env_from_yaml(yaml).unwrap();
+            env.validate("test")
+                .unwrap_or_else(|e| panic!("expected valid for:\n{yaml}\ngot: {e:#}"));
+        }
+    }
+
+    #[test]
+    fn worker_assignment_rejects_invalid_configs() {
+        let cases = [
+            (
+                "workers:\n  assignment:\n    mode: separate\n",
+                "invalid workers.assignment.mode",
+            ),
+            (
+                "workers:\n  assignment:\n    producers: 1\n    consumers: 1\n",
+                "Set mode: separated",
+            ),
+            (
+                "workers:\n  assignment:\n    mode: mixed\n    ratio: '1:1'\n",
+                "Set mode: separated",
+            ),
+            (
+                "workers:\n  assignment:\n    mode: separated\n    ratio: '1:1'\n    producers: 1\n    consumers: 1\n",
+                "not both",
+            ),
+            (
+                "workers:\n  assignment:\n    mode: separated\n    producers: 1\n",
+                "together",
+            ),
+            (
+                "workers:\n  assignment:\n    mode: separated\n    producers: 0\n    consumers: 1\n",
+                "must be >= 1",
+            ),
+            (
+                "workers:\n  assignment:\n    mode: separated\n    ratio: '0:1'\n",
+                "invalid workers.assignment.ratio",
+            ),
+            (
+                "workers:\n  assignment:\n    mode: separated\n    ratio: '1:2:3'\n",
+                "invalid workers.assignment.ratio",
+            ),
+            (
+                "workers:\n  assignment:\n    mode: separated\n    ratio: 'abc'\n",
+                "invalid workers.assignment.ratio",
+            ),
+        ];
+        for (yaml, expected_substr) in cases {
+            let env = env_from_yaml(yaml).unwrap();
+            let err = env
+                .validate("test")
+                .expect_err(&format!("expected error for:\n{yaml}"));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(expected_substr),
+                "for:\n{yaml}\nexpected error containing '{expected_substr}', got: {msg}"
+            );
+        }
     }
 }

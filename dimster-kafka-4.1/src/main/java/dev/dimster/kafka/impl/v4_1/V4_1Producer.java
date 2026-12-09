@@ -31,6 +31,11 @@ public class V4_1Producer<K, V> implements RawProducer<K, V> {
     }
 
     @Override
+    public void flush() {
+        producer.flush();
+    }
+
+    @Override
     public void initTransactions() {
         producer.initTransactions();
     }

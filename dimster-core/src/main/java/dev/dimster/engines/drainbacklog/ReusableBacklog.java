@@ -23,6 +23,8 @@ public class ReusableBacklog {
     public String builtAtLabel;
     /** Built for the warm-up, before the workload's first test point. */
     public boolean builtForWarmUp;
+    /** Built or adopted upfront before any warm-up or test point ran (preBuildBacklogs). */
+    public boolean preBuilt;
     /**
      * Found complete on the cluster (reuseTopic) rather than built: by an
      * earlier workload or run, or earlier in this workload. Then

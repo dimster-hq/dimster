@@ -937,6 +937,7 @@ fn deploy(
             .and_then(|k| k.image.as_deref())
             .unwrap_or("apache/kafka");
         let kafka_version = kafka.and_then(|k| k.version.as_deref());
+        let kafka_local_image = kafka.is_some_and(|k| k.local_image);
         let storage_class = kafka.and_then(|k| k.pvc_storage_class.as_deref());
         let kafka_inline_extra = kafka.and_then(|k| k.extra_config.as_deref());
         let kafka_node_label = kafka.and_then(|k| k.node_label.as_deref());
@@ -1173,6 +1174,10 @@ fn deploy(
         value: {kafka_image}:{version}
 "#
             ));
+            if kafka_local_image {
+                let image_id = load_local_kafka_image(env_config, kafka_image, version)?;
+                patches.push_str(&local_kafka_image_patch(&image_id));
+            }
         }
 
         // Extra Kafka config (broker config file properties + inline extraConfig)
@@ -1713,6 +1718,60 @@ images:
     }
 
     Ok(())
+}
+
+/// Makes a host-built Kafka image (`kafka.localImage`) available to the env's
+/// local cluster, the way `dimster build` does for Dimster's own image, and
+/// returns its image ID.
+fn load_local_kafka_image(env_config: &Environment, name: &str, version: &str) -> Result<String> {
+    // Only the name says where an image lives; tags such as "4.5.0" have dots too.
+    if is_registry_image(name) {
+        bail!(
+            "kafka.localImage is set but {} is a registry image; local images are loaded into \
+             a local cluster. Push it to the registry and unset localImage instead.",
+            name
+        );
+    }
+    let image = &format!("{name}:{version}");
+    let output = std::process::Command::new("docker")
+        .args(["image", "inspect", "--format", "{{.Id}}", image])
+        .output()
+        .context("Failed to run docker image inspect")?;
+    if !output.status.success() {
+        bail!(
+            "kafka.localImage is set but the image {} is not in the local Docker daemon. \
+             Build it locally first.",
+            image
+        );
+    }
+    let image_id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    crate::commands::build::load_image_into_distro(
+        env_config.distro(),
+        image,
+        env_config.context.as_deref(),
+    )?;
+    Ok(image_id)
+}
+
+/// The StatefulSet patch for a local Kafka image: the brokers never pull it
+/// (it is only on the cluster's nodes), and the image ID is recorded on the
+/// pod template, so a rebuilt image changes the Kafka spec hash and the
+/// brokers are recreated with it.
+fn local_kafka_image_patch(image_id: &str) -> String {
+    format!(
+        r#"  - target:
+      kind: StatefulSet
+      name: kafka
+    patch: |
+      - op: add
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Never
+      - op: add
+        path: /spec/template/metadata/annotations
+        value:
+          dimster.dev/kafka-image-id: "{image_id}"
+"#
+    )
 }
 
 /// Convert K8s CPU value to integer cores for Kafka thread calculation.
@@ -2527,6 +2586,26 @@ spec:
             spec: spec.map(String::from),
             storage: storage.map(String::from),
         }
+    }
+
+    #[test]
+    fn local_kafka_image_patch_never_pulls_and_records_the_image_id() {
+        let patch = local_kafka_image_patch("sha256:abc");
+        let parsed: serde_yaml::Value =
+            serde_yaml::from_str(&format!("patches:\n{patch}")).unwrap();
+        let entry = &parsed["patches"][0];
+        assert_eq!(entry["target"]["name"].as_str(), Some("kafka"));
+        let ops: serde_yaml::Value =
+            serde_yaml::from_str(entry["patch"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            ops[0]["path"].as_str(),
+            Some("/spec/template/spec/containers/0/imagePullPolicy")
+        );
+        assert_eq!(ops[0]["value"].as_str(), Some("Never"));
+        assert_eq!(
+            ops[1]["value"]["dimster.dev/kafka-image-id"].as_str(),
+            Some("sha256:abc")
+        );
     }
 
     #[test]

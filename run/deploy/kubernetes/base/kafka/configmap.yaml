@@ -99,12 +99,19 @@ data:
     CLUSTER_ID=${KAFKA_CLUSTER_ID:-"dimster-benchmark-cluster-001"}
     DATA_DIR="/var/kafka-data/kafka-logs"
 
-    # Format storage if not already formatted
+    # Format storage if not already formatted. KAFKA_FORMAT_RELEASE_VERSION
+    # (set through kafka.env) formats at a given metadata version, such as
+    # an unstable one of a development build.
     if [ ! -f "$DATA_DIR/meta.properties" ]; then
+      RELEASE_VERSION_ARGS=()
+      if [ -n "${KAFKA_FORMAT_RELEASE_VERSION:-}" ]; then
+        RELEASE_VERSION_ARGS=(--release-version "$KAFKA_FORMAT_RELEASE_VERSION")
+      fi
       /opt/kafka/bin/kafka-storage.sh format \
         --config /tmp/server.properties \
         --cluster-id "$CLUSTER_ID" \
-        --ignore-formatted
+        --ignore-formatted \
+        "${RELEASE_VERSION_ARGS[@]}"
     fi
 
     exec /opt/kafka/bin/kafka-server-start.sh /tmp/server.properties

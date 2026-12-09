@@ -2,6 +2,7 @@ package dev.dimster.engines.explore;
 
 import dev.dimster.BaseEngine;
 import dev.dimster.BaseWorkload;
+import dev.dimster.utils.CoordinatorLog;
 import dev.dimster.utils.Sleeper;
 import dev.dimster.BenchmarkRunner;
 import dev.dimster.RepeatMerger;
@@ -133,12 +134,14 @@ public class ExploreEngine extends BaseEngine {
                         sr -> sr.name, name -> {
                             var sr = new ExploreResult.ScenarioResult();
                             sr.name = name;
-                            log.info("===== SCENARIO: {} =====", name);
                             return sr;
                         });
 
-                log.info("--- Test {}/{}: {} ---", i + 1, totalTests, point.label());
-                log.info("Merged workload:\n{}", point.toLogString());
+                long tpStartNanos = System.nanoTime();
+                CoordinatorLog.logSectionStart(log, CoordinatorLog.testPointStartTitle(
+                        i, totalTests, point.label(),
+                        point.scenarioName(), point.scenarioIndex(), point.totalScenarios()));
+                CoordinatorLog.logConfig(log, point.toLogString());
                 this.useDeliveryLatency = config.useDeliveryLatencyForThreshold || point.consumerProcMsMax() > 0;
                 String thresholdLabel = this.useDeliveryLatency ? "e2e-dlv" : "e2e";
                 log.info("    Thresholds: p{}-{} <= {} ms (sustain <= {} ms), publish delay <= {} ms (sustain <= {} ms)",
@@ -171,7 +174,17 @@ public class ExploreEngine extends BaseEngine {
                     checkpointCallback.onTestPointCompleted(i, result);
                 }
 
-                cooldownBetweenTests(exploreWorkload.engineConfig.cooldownMinutes, point, i, totalTests);
+                teardownTestPoint(point, i, totalTests);
+
+                long tpElapsedMs = (System.nanoTime() - tpStartNanos) / 1_000_000L;
+                String tpSummary = String.format("%s msg/s (%s MB/s) [%s]",
+                        rateFormat.format(outcome.peakSustainableRate),
+                        throughputFormat.format(outcome.peakSustainableThroughputMBs),
+                        outcome.reason);
+                CoordinatorLog.logSectionEnd(log, CoordinatorLog.testPointEndTitle(
+                        i, totalTests, point.label(), tpSummary, tpElapsedMs));
+
+                cooldownAfterTestPoint(exploreWorkload.engineConfig.cooldownMinutes, i, totalTests);
             }
         } catch (StopRequestedException e) {
             // Surface the stop to BenchmarkRunner so it does not treat the
@@ -202,6 +215,7 @@ public class ExploreEngine extends BaseEngine {
         outcome.consumerType = point.consumerType().toString();
 
         // Clean up from previous test
+        CoordinatorLog.logSubPhase(log, "Setup");
         worker.stopAll();
         worker.awaitStopComplete(java.time.Duration.ofMinutes(10));
 
@@ -210,8 +224,7 @@ public class ExploreEngine extends BaseEngine {
         worker.setKafkaConfig(pointConfig);
         openCluster(pointConfig);
 
-        cluster.deleteTestTopics();
-        cluster.deleteTestGroups();
+        cleanupLeftovers();
 
         // Plan topology first so the planner owns topic + group naming, then create
         // the actual Kafka topics from the planned names.
@@ -248,6 +261,7 @@ public class ExploreEngine extends BaseEngine {
                 point.partitionsPerTopic(), point.messageDistributorSkew()));
 
         // Find peak sustainable rate
+        CoordinatorLog.logSubPhase(log, "Explore");
         findPeakRate(exploreConfig, outcome, point);
 
         // stop producing as the test point is over
@@ -266,7 +280,7 @@ public class ExploreEngine extends BaseEngine {
         if (this.useDeliveryLatency) {
             String reason = point.consumerProcMsMax() > 0 ? "Consumer processing time configured"
                     : "useDeliveryLatencyForThreshold configured";
-            log.info("Using batch delivery end-to-end latency instead of per-message. Reason: {}", reason);
+            log.info("    Using batch delivery end-to-end latency instead of per-message (reason: {})", reason);
         }
 
         // Phase 1: Find saturation point.
@@ -990,23 +1004,21 @@ public class ExploreEngine extends BaseEngine {
                 caughtUp = true;
                 break;
             } else if (received == lastRecv) {
-                // Check broker-reported lag — if 0, remaining backlog is phantom
-                // messages that will never arrive (e.g. lost in-flight acks)
-                long totalLag = 0;
-                for (String group : groupNames) {
-                    Map<TopicPartition, Long> lagByPartition = isShareGroup
-                            ? cluster.getShareGroupLag(group)
-                            : cluster.getConsumerGroupLag(group);
-                    totalLag += lagByPartition.values().stream().mapToLong(Long::longValue).sum();
+                // Check broker-reported lag in one batched query — if 0, remaining backlog
+                // is phantom messages that will never arrive (e.g. lost in-flight acks).
+                try {
+                    long totalLag = cluster.totalGroupLag(groupNames, isShareGroup);
+                    if (totalLag == 0) {
+                        log.info("    Stabilize: Broker lag is 0 but local counters show backlog (sent={}, received={}). "
+                                + "Either lost messages or bad Dimster counters  — breaking out early.", sent, received);
+                        caughtUp = true;
+                        break;
+                    }
+                    log.info("    Stabilize: Messages sent total: {}, messages received total: {}, broker lag: {}",
+                            sent, received, totalLag);
+                } catch (Exception e) {
+                    log.warn("    Stabilize: Failed to query broker lag: {}", e.getMessage());
                 }
-                if (totalLag == 0) {
-                    log.info("    Stabilize: Broker lag is 0 but local counters show backlog (sent={}, received={}). "
-                            + "Either lost messages or bad Dimster counters  — breaking out early.", sent, received);
-                    caughtUp = true;
-                    break;
-                }
-                log.info("    Stabilize: Messages sent total: {}, messages received total: {}, broker lag: {}",
-                        sent, received, totalLag);
             } else {
                 log.info("    Stabilize: Messages sent total: {}, messages received total: {}",
                         sent, received);

@@ -41,9 +41,9 @@ public class BaseWorkloadSerializationTest {
         assertFalse(mapper.writeValueAsString(new BaseWorkload()).contains("dataset"));
 
         var bw = new BaseWorkload();
-        bw.dataset = new dev.dimster.datagen.DatasetSpec();
+        bw.dataset = new dev.dimster.datagen.spec.DatasetSpec();
         bw.dataset.preset = "clicks";
-        bw.dataset.format = dev.dimster.datagen.RecordFormat.JSON;
+        bw.dataset.format = dev.dimster.datagen.spec.DatasetFormat.JSON;
         String json = mapper.writeValueAsString(bw);
         assertTrue(json, json.contains("\"dataset\":{\"preset\":\"clicks\",\"format\":\"JSON\"}"));
         var copy = mapper.readValue(json, BaseWorkload.class);

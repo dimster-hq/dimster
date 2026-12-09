@@ -32,6 +32,12 @@ public interface RawProducer<K, V> extends AutoCloseable {
     Future<RecordMetadata> send(ProducerRecord<K, V> record, Callback callback);
 
     /**
+     * Blocks until all buffered and in-flight sends have been acknowledged by
+     * the broker (or failed).
+     */
+    void flush();
+
+    /**
      * Initialises this producer's transactional state with the broker. Must be
      * called once before the first {@link #beginTransaction()}.
      */

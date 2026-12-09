@@ -6,9 +6,11 @@ import dev.dimster.engines.explore.ExploreResult;
 import dev.dimster.engines.run.RunResult;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.TreeMap;
 import java.util.function.ToDoubleFunction;
 import java.util.regex.Matcher;
@@ -135,6 +137,10 @@ public class RepeatMerger {
             var built = outcomes.stream().filter(o -> o.drain.reusedBacklogFrom == null).toList();
             m.drain.buildDurationMs = built.isEmpty() ? 0 : avgLong(built, o -> o.drain.buildDurationMs);
             m.drain.drainDurationMs = avgLong(outcomes, o -> o.drain.drainDurationMs);
+            // The worst end: one timed-out run makes the average a lower bound.
+            m.drain.endedBy = outcomes.stream().map(o -> o.drain.endedBy).filter(Objects::nonNull)
+                    .max(Comparator.naturalOrder()).orElse(null);
+            m.drain.drainIdleSeconds = outcomes.getFirst().drain.drainIdleSeconds;
             m.drain.backlogProducerRate = outcomes.getFirst().drain.backlogProducerRate;
             // Time series left empty in merged result
 

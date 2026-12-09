@@ -1,6 +1,5 @@
 package dev.dimster.kafka;
 
-import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -15,8 +14,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import dev.dimster.MessageType;
-import dev.dimster.datagen.RecordFormat;
 import dev.dimster.datagen.RecordPrinter;
+import dev.dimster.datagen.RecordValues;
+import dev.dimster.datagen.spec.DatasetFormat;
 import dev.dimster.flink.FlinkEmitTime;
 import dev.dimster.spi.kafka.AckType;
 import dev.dimster.spi.kafka.RawShareConsumer;
@@ -33,8 +33,9 @@ import org.slf4j.LoggerFactory;
 /**
  * Runs a Kafka share-group consumer (KIP-932) and translates polling,
  * acknowledgement, and simulated processing into Dimster's callback and metrics
- * abstractions. Uses zero-copy {@link ByteBuffer} values and a single-pass fast
- * path when {@code procMsMax == 0}.
+ * abstractions. Supports {@code Object} values (zero-copy {@code ByteBuffer}s
+ * or decoded {@code DatasetRow}s) and uses a single-pass fast path when
+ * {@code procMsMax == 0}.
  */
 public class KafkaShareConsumerWrapper implements AutoCloseable, ShareAckListener, KafkaMetricsSource {
 
@@ -48,7 +49,7 @@ public class KafkaShareConsumerWrapper implements AutoCloseable, ShareAckListene
     // impl is chosen at startup via ServiceLoader (KafkaClientFactory) and is
     // only available on dimster builds against Kafka 4.2+; pre-4.2 builds fail
     // fast at workload-build time via the factory's capabilities() check.
-    private final RawShareConsumer<String, ByteBuffer> consumer;
+    private final RawShareConsumer<String, Object> consumer;
     private final ConsumerCallback callback;
     private final String name;
     private final boolean explicitAck;
@@ -81,7 +82,7 @@ public class KafkaShareConsumerWrapper implements AutoCloseable, ShareAckListene
     private final RecordPrinter recordPrinter;
     /** Layout of the consumed values (RAW for the payload dataset, else the
      *  dataset's format), used to find each record's message type. */
-    private final RecordFormat recordFormat;
+    private final DatasetFormat recordFormat;
     /** When true, inspect record headers for Flink emit-time stamps; skipped on non-Flink runs. */
     private final boolean checkFlinkEmitTime;
 
@@ -91,7 +92,7 @@ public class KafkaShareConsumerWrapper implements AutoCloseable, ShareAckListene
      *     the planner uses, so {@code LocalWorker.removeConsumers} can
      *     look up wrappers by name.
      */
-    public KafkaShareConsumerWrapper(RawShareConsumer<String, ByteBuffer> consumer,
+    public KafkaShareConsumerWrapper(RawShareConsumer<String, Object> consumer,
                                      Properties consumerConfig,
                                      ConsumerCallback callback,
                                      String topic,
@@ -101,12 +102,12 @@ public class KafkaShareConsumerWrapper implements AutoCloseable, ShareAckListene
                                      int procParallelism,
                                      boolean printMessages,
                                      RecordPrinter recordPrinter,
-                                     RecordFormat recordFormat) {
+                                     DatasetFormat recordFormat) {
         this(consumer, consumerConfig, callback, topic, name, procMsMin, procMsMax,
                 procParallelism, printMessages, recordPrinter, recordFormat, true);
     }
 
-    public KafkaShareConsumerWrapper(RawShareConsumer<String, ByteBuffer> consumer,
+    public KafkaShareConsumerWrapper(RawShareConsumer<String, Object> consumer,
                                      Properties consumerConfig,
                                      ConsumerCallback callback,
                                      String topic,
@@ -116,7 +117,7 @@ public class KafkaShareConsumerWrapper implements AutoCloseable, ShareAckListene
                                      int procParallelism,
                                      boolean printMessages,
                                      RecordPrinter recordPrinter,
-                                     RecordFormat recordFormat,
+                                     DatasetFormat recordFormat,
                                      boolean checkFlinkEmitTime) {
         this.consumer = consumer;
         this.callback = callback;
@@ -165,7 +166,7 @@ public class KafkaShareConsumerWrapper implements AutoCloseable, ShareAckListene
         try {
             while (!closing.get()) {
                 try {
-                    ConsumerRecords<String, ByteBuffer> records = consumer.poll(pollTimeout);
+                    ConsumerRecords<String, Object> records = consumer.poll(pollTimeout);
                     if (closing.get()) return;
                     running = true;
                     Instant deliveryTime = Instant.now();
@@ -219,10 +220,10 @@ public class KafkaShareConsumerWrapper implements AutoCloseable, ShareAckListene
         }
     }
 
-    private void processFastPath(ConsumerRecords<String, ByteBuffer> records, Instant deliveryTime) {
+    private void processFastPath(ConsumerRecords<String, Object> records, Instant deliveryTime) {
         boolean debugReceive = printMessages && log.isDebugEnabled();
         for (TopicPartition tp : records.partitions()) {
-            List<ConsumerRecord<String, ByteBuffer>> partRecords = records.records(tp);
+            List<ConsumerRecord<String, Object>> partRecords = records.records(tp);
             int size = partRecords.size();
             if (size == 0) {
                 continue;
@@ -237,7 +238,7 @@ public class KafkaShareConsumerWrapper implements AutoCloseable, ShareAckListene
                 }
             } else {
                 for (int i = 0; i < size; i++) {
-                    ConsumerRecord<String, ByteBuffer> record = partRecords.get(i);
+                    ConsumerRecord<String, Object> record = partRecords.get(i);
                     if (debugReceive) {
                         log.debug("RECEIVED client={} topic={} partition={} offset={}", this.name,
                                 record.topic(), record.partition(), record.offset());
@@ -246,7 +247,7 @@ public class KafkaShareConsumerWrapper implements AutoCloseable, ShareAckListene
                     callback.messageReceived(record.value(), recordFormat, tp.topic(), tp.partition(),
                             record.timestamp(), deliveryTime, deliveryTime);
                     if (checkFlinkEmitTime) {
-                        FlinkEmitTime.reportBuffer(callback, record, recordFormat, deliveryTime);
+                        FlinkEmitTime.report(callback, record, recordFormat, deliveryTime);
                     }
                     if (explicitAck) {
                         consumer.acknowledge(record, AckType.ACCEPT);
@@ -256,12 +257,12 @@ public class KafkaShareConsumerWrapper implements AutoCloseable, ShareAckListene
         }
     }
 
-    private void processWithSimulatedDelay(ConsumerRecords<String, ByteBuffer> records,
+    private void processWithSimulatedDelay(ConsumerRecords<String, Object> records,
                                            int recordCount, Instant deliveryTime) {
         boolean debugReceive = printMessages && log.isDebugEnabled();
-        var recordList = new ArrayList<ConsumerRecord<String, ByteBuffer>>(recordCount);
+        var recordList = new ArrayList<ConsumerRecord<String, Object>>(recordCount);
         for (TopicPartition tp : records.partitions()) {
-            List<ConsumerRecord<String, ByteBuffer>> partRecords = records.records(tp);
+            List<ConsumerRecord<String, Object>> partRecords = records.records(tp);
             if (debugReceive) {
                 for (int i = 0, n = partRecords.size(); i < n; i++) {
                     var r = partRecords.get(i);
@@ -286,7 +287,7 @@ public class KafkaShareConsumerWrapper implements AutoCloseable, ShareAckListene
                     callback.messageReceived(record.value(), recordFormat, record.topic(), record.partition(),
                             record.timestamp(), deliveryTime, simulatedProcessingStartTime);
                     if (checkFlinkEmitTime) {
-                        FlinkEmitTime.reportBuffer(callback, record, recordFormat, simulatedProcessingStartTime);
+                        FlinkEmitTime.report(callback, record, recordFormat, simulatedProcessingStartTime);
                     }
                     // acknowledge(ACCEPT) is local-only (no network I/O).
                     if (explicitAck) {
@@ -296,13 +297,11 @@ public class KafkaShareConsumerWrapper implements AutoCloseable, ShareAckListene
         );
     }
 
-    private void logProcessedRecord(ConsumerRecord<String, ByteBuffer> record, Instant processingStartTime) {
+    private void logProcessedRecord(ConsumerRecord<String, Object> record, Instant processingStartTime) {
         long e2eLatencyMs = processingStartTime.toEpochMilli() - record.timestamp();
-        ByteBuffer value = record.value();
-        String msgType = MessageType.nameOf(recordFormat.typeOfBuffer(value));
-        String suffix = recordPrinter != null
-                ? RecordPrinter.logSuffix(recordPrinter, record.key(), RecordFormat.toByteArray(value))
-                : "";
+        Object value = record.value();
+        String msgType = MessageType.nameOf(RecordValues.typeOf(recordFormat, value));
+        String suffix = RecordPrinter.logSuffix(recordPrinter, record.key(), value);
         log.info("PROCESSED client={} topic={} partition={} offset={} timestamp={} e2eLatencyMs={} type={}{}",
                 this.name, record.topic(), record.partition(),
                 record.offset(), record.timestamp(), e2eLatencyMs, msgType, suffix);

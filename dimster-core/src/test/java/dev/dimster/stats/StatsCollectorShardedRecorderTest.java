@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import dev.dimster.MessageType;
-import dev.dimster.datagen.RecordFormat;
+import dev.dimster.datagen.spec.DatasetFormat;
 import dev.dimster.worker.commands.PeriodStats;
 import org.HdrHistogram.Histogram;
 import org.junit.Test;
@@ -66,7 +66,7 @@ public class StatsCollectorShardedRecorderTest {
                 try {
                     startGate.await();
                     for (int i = 0; i < messagesPerThread; i++) {
-                        stats.messageReceived(NORMAL, RecordFormat.RAW, "taxi", 0,
+                        stats.messageReceived(NORMAL, DatasetFormat.RAW, "taxi", 0,
                                 publishMillis, delivery, delivery);
                     }
                 } catch (Throwable ex) {
@@ -123,17 +123,17 @@ public class StatsCollectorShardedRecorderTest {
 
         Thread worker = new Thread(() -> {
             try {
-                stats.messageReceived(NORMAL, RecordFormat.RAW, "t", 0, publishMillis, firstDelivery, firstDelivery);
+                stats.messageReceived(NORMAL, DatasetFormat.RAW, "t", 0, publishMillis, firstDelivery, firstDelivery);
                 stats.recordTransactionCommit(4_000);
                 phase1Done.countDown();
 
                 allowPhase2.await();
-                stats.messageReceived(NORMAL, RecordFormat.RAW, "t", 0, publishMillis, secondDelivery, secondDelivery);
+                stats.messageReceived(NORMAL, DatasetFormat.RAW, "t", 0, publishMillis, secondDelivery, secondDelivery);
                 stats.recordTransactionCommit(7_000);
                 phase2Done.countDown();
 
                 allowPhase3.await();
-                stats.messageReceived(NORMAL, RecordFormat.RAW, "t", 0, publishMillis, thirdDelivery, thirdDelivery);
+                stats.messageReceived(NORMAL, DatasetFormat.RAW, "t", 0, publishMillis, thirdDelivery, thirdDelivery);
                 stats.recordTransactionCommit(11_000);
                 phase3Done.countDown();
             } catch (InterruptedException e) {

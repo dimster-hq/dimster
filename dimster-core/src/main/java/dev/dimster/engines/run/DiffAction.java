@@ -116,7 +116,7 @@ public sealed interface DiffAction {
      * size, and the producer restart that follows picks it up (each
      * runProducer task captures the dataset when it starts).
      */
-    record SetDataset(dev.dimster.datagen.ResolvedDataset dataset, int messageSize, String reason)
+    record SetDataset(dev.dimster.datagen.spec.ResolvedDataset dataset, int messageSize, String reason)
             implements DiffAction {
         @Override public String describe() {
             return "set-dataset to messageSize=" + messageSize + " — " + reason;

@@ -24,7 +24,8 @@ import java.util.Map;
  * sink from the query's resolved schema ({@link DdlBuilder}) and stamps each
  * output record with its emit time ({@link EmitTimeHeaders}). With
  * {@code outputColumns: DIMSTER_ONLY} the sink writes only Dimster's fields,
- * not the query's data columns. All pairs go
+ * not the query's data columns, though the job still computes and reads
+ * them. All pairs go
  * into one statement set, so the test point is a single job and its pipelines
  * share slots.
  */
@@ -75,7 +76,14 @@ public final class DimsterSqlJob {
             DdlBuilder.SinkLayout layout = DdlBuilder.sinkLayout(
                     columns(query.getResolvedSchema()),
                     columns(tEnv.from("source").getResolvedSchema()));
+            // Hack: columns the sink doesn't write are passed to the emit-time
+            // call, which ignores them, so that the planner still computes
+            // them and pushes them down to the source. See EmitTimeHeaders.
+            Expression[] unwritten = new Expression[0];
             if (spec.dimsterOnly()) {
+                unwritten = layout.dataColumns().stream()
+                        .map(c -> Expressions.$(c.name()))
+                        .toArray(Expression[]::new);
                 layout = layout.withoutDataColumns();
             }
             tEnv.executeSql(DdlBuilder.sinkDdl(spec, i, layout));
@@ -85,7 +93,7 @@ public final class DimsterSqlJob {
             List<Expression> sinkColumns = new ArrayList<>(layout.columnNames().stream()
                     .map(Expressions::$)
                     .toList());
-            sinkColumns.add(Expressions.call(EmitTimeHeaders.class).as(DdlBuilder.HEADERS));
+            sinkColumns.add(Expressions.call(EmitTimeHeaders.class, (Object[]) unwritten).as(DdlBuilder.HEADERS));
             Table ordered = query.select(sinkColumns.toArray(Expression[]::new));
             statements.add(ordered.insertInto(
                     DdlBuilder.quote(catalog) + "." + DdlBuilder.quote(database) + "." + DdlBuilder.quote("sink")));

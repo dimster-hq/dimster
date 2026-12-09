@@ -1,58 +1,35 @@
 package dev.dimster.datagen;
 
 import dev.dimster.MessageType;
+import dev.dimster.datagen.generate.RankSampler;
+import dev.dimster.datagen.generate.ValueGenerator;
+import dev.dimster.datagen.spec.DatasetFormat;
+import dev.dimster.datagen.spec.FieldSpec;
+import dev.dimster.datagen.spec.ResolvedDataset;
 
-import java.nio.charset.StandardCharsets;
-import java.util.List;
 import java.util.SplittableRandom;
-import java.util.concurrent.atomic.AtomicReferenceArray;
-import java.util.function.LongFunction;
 
 /**
- * The worker-side entry point for generating a dataset: built once per worker
- * when a test point's {@link ResolvedDataset} arrives, then asked for one
- * {@link RowGenerator} per producer thread.
+ * The worker-side entry point for generating a dataset's records: built once
+ * per worker when a test point's {@link ResolvedDataset} arrives, then asked
+ * for one {@link RecordGenerator} per producer thread.
  *
- * <p>It owns what is shared by all producer threads: the rank-to-value
- * mappings of STRING and BYTES columns and, for columns with at most
- * {@link #CACHE_MAX_CARDINALITY} values, a cache of the encoded values so that
- * composite values (names, addresses, URLs) and random payloads are built
- * once rather than per row. Values are deterministic per rank, so threads racing to fill the same
- * cache slot store equal values; the {@link AtomicReferenceArray} gives safe
- * publication. Everything here is thread-safe; per-thread state lives in
- * {@link RowGenerator}.
+ * <p>It puts the two layers together: a {@link ValueGenerator}, which
+ * generates field values and knows nothing about formats, and the record
+ * generators, which turn each record's values into what the producer sends.
+ * Thread-safe; per-thread state lives in the record generators.
  */
 public final class DatasetGenerator {
 
-    /** Columns with more values than this compute values per row instead of caching them. */
-    static final int CACHE_MAX_CARDINALITY = 100_000;
-    /** BYTES columns whose values could take more than this compute them per row instead. */
-    static final long CACHE_MAX_BYTES = 64L << 20;
-
     private final ResolvedDataset dataset;
-    /**
-     * Per column: rank -> encoded value for STRING columns and categorical
-     * BYTES columns, null otherwise.
-     */
-    private final LongFunction<byte[]>[] rankValues;
+    private final ValueGenerator values;
     /** Whole records of the payload dataset, shared by all producers; null for other datasets. */
     private final PrebuiltRecords prebuilt;
 
-    @SuppressWarnings("unchecked")
     public DatasetGenerator(ResolvedDataset dataset) {
         this.dataset = dataset;
-        List<ResolvedDataset.Column> columns = dataset.columns();
-        this.rankValues = new LongFunction[columns.size()];
-        for (int i = 0; i < columns.size(); i++) {
-            ResolvedDataset.Column c = columns.get(i);
-            if (c.type() == ColumnSpec.Type.STRING) {
-                rankValues[i] = stringValuesFor(c);
-            } else if (c.type() == ColumnSpec.Type.BYTES && c.categorical()) {
-                rankValues[i] = bytesValuesFor(c);
-            }
-        }
-        this.prebuilt = PrebuiltRecords.applies(dataset) ? new PrebuiltRecords(dataset.columns().get(0),
-                bytesValueFunction(dataset.columns().get(0))) : null;
+        this.values = new ValueGenerator(dataset);
+        this.prebuilt = PrebuiltRecords.applies(dataset) ? new PrebuiltRecords(dataset, values) : null;
     }
 
     public ResolvedDataset dataset() {
@@ -60,7 +37,7 @@ public final class DatasetGenerator {
     }
 
     /**
-     * A row generator for one producer thread.
+     * The record generator of one producer thread, for the dataset's format.
      *
      * @param producerName the producer's stable name, unique across the test;
      *                     seeds the producer's random stream
@@ -68,92 +45,37 @@ public final class DatasetGenerator {
      *                     topic across workers; makes SEQUENCE values unique
      *                     within a topic
      */
-    public RowGenerator newRowGenerator(String producerName, int producerIdx) {
-        List<ResolvedDataset.Column> columns = dataset.columns();
-        ColumnGenerator[] generators = new ColumnGenerator[columns.size()];
-        for (int i = 0; i < generators.length; i++) {
-            ResolvedDataset.Column c = columns.get(i);
-            long columnSeed = Hashing.columnSeed(dataset.seed(), c.name());
-            generators[i] = switch (c.type()) {
-                case LONG, INT -> c.categorical()
-                        ? new ColumnGenerator.CategoricalIntegral(c, columnSeed)
-                        : new ColumnGenerator.RangeIntegral(c);
-                case TIMESTAMP -> new ColumnGenerator.Timestamp(c);
-                case SEQUENCE -> new ColumnGenerator.Sequence(c, producerIdx);
-                case DOUBLE -> new ColumnGenerator.DoubleColumn(c);
-                case BOOLEAN -> new ColumnGenerator.BooleanColumn(c);
-                case STRING -> new ColumnGenerator.StringColumn(c, rankValues[i]);
-                case BYTES -> new ColumnGenerator.BytesColumn(c, rankValues[i]);
-            };
-        }
-        return new RowGenerator(Hashing.producerSeed(dataset.seed(), producerName.hashCode()), generators,
-                dataset.format().newWriter(dataset), dataset.keyColumnIndex(),
-                prebuilt, prebuilt != null ? RankSampler.of(columns.get(0)) : null);
+    public RecordGenerator newRecordGenerator(String producerName, int producerIdx) {
+        return newEncodedGenerator(producerName, producerIdx);
+    }
+
+    /** An encoded record generator; the dataset's format must be encoded as bytes. */
+    public EncodedRecordGenerator newEncodedGenerator(String producerName, int producerIdx) {
+        return new EncodedRecordGenerator(dataset, values.newStream(producerName, producerIdx), prebuilt);
     }
 
     /**
-     * Average encoded size of a normal record, estimated from {@code rows}
-     * generated rows. Engines and results that convert message counts to
-     * bytes use this as the test point's message size when a dataset is set.
+     * A row generator, whatever the dataset's format. With the same producer
+     * name and index it generates the same values as the encoded generator.
+     */
+    public RowRecordGenerator newRowGenerator(String producerName, int producerIdx) {
+        return new RowRecordGenerator(dataset, values.newStream(producerName, producerIdx));
+    }
+
+    /**
+     * Average size of a normal record ({@link RecordValues#sizeOf}),
+     * estimated from {@code rows} generated records. Engines and results that
+     * convert message counts to bytes use this as the test point's message
+     * size when a dataset is set.
      */
     public static int estimateAverageRecordSize(ResolvedDataset dataset, int rows) {
-        RowGenerator gen = new DatasetGenerator(dataset).newRowGenerator("size-estimate", 0);
-        byte[] header = {0};
+        RecordGenerator gen = new DatasetGenerator(dataset).newRecordGenerator("size-estimate", 0);
+        byte[] header = {MessageType.NORMAL};
         long total = 0;
         for (int i = 0; i < rows; i++) {
-            total += gen.next(header).length;
+            total += RecordValues.sizeOf(gen.next(header));
         }
         return (int) Math.max(1, Math.round((double) total / rows));
-    }
-
-    private LongFunction<byte[]> stringValuesFor(ResolvedDataset.Column c) {
-        if (c.values() != null) {
-            byte[][] encoded = new byte[c.values().size()][];
-            for (int j = 0; j < encoded.length; j++) {
-                encoded[j] = c.values().get(j).getBytes(StandardCharsets.UTF_8);
-            }
-            return rank -> encoded[(int) rank];
-        }
-        StringValues values = StringValues.of(c.kind(), Hashing.columnSeed(dataset.seed(), c.name()),
-                c.minLength(), c.maxLength(), c.minWords(), c.maxWords());
-        if (values instanceof StringValues.DictionaryValues || !c.categorical()
-                || c.cardinality() > CACHE_MAX_CARDINALITY) {
-            // Dictionary lookups are already O(1); unbounded and very large
-            // columns would not fit a cache.
-            return values::valueFor;
-        }
-        return cached(c, values::valueFor);
-    }
-
-    /**
-     * Rank -> value for a categorical BYTES column: the fixed value, or bytes
-     * from a random stream seeded by the rank, so every producer agrees on
-     * each rank's value.
-     */
-    private LongFunction<byte[]> bytesValuesFor(ResolvedDataset.Column c) {
-        LongFunction<byte[]> values = bytesValueFunction(c);
-        if (c.fixedValue() != null || !cacheable(c)) {
-            return values;
-        }
-        return cached(c, values);
-    }
-
-    /** The uncached rank -> value function of a categorical BYTES column. */
-    private LongFunction<byte[]> bytesValueFunction(ResolvedDataset.Column c) {
-        if (c.fixedValue() != null) {
-            byte[] fixed = c.fixedValue();
-            return rank -> fixed;
-        }
-        long columnSeed = Hashing.columnSeed(dataset.seed(), c.name());
-        return rank -> ColumnGenerator.BytesColumn.randomValue(
-                new SplittableRandom(Hashing.rankSeed(columnSeed, rank)),
-                c.minLength(), c.maxLength(), c.randomRatio());
-    }
-
-    /** Whether all of a BYTES column's values fit the cache limits. */
-    private static boolean cacheable(ResolvedDataset.Column c) {
-        return c.cardinality() <= CACHE_MAX_CARDINALITY
-                && c.cardinality() * (c.maxLength() + 1L) <= CACHE_MAX_BYTES;
     }
 
     /**
@@ -173,49 +95,38 @@ public final class DatasetGenerator {
     static final class PrebuiltRecords {
         /** Indexed by rank: {@code {NORMAL, payload(rank)...}}. */
         private final byte[][] records;
+        private final RankSampler ranks;
 
-        PrebuiltRecords(ResolvedDataset.Column payload, LongFunction<byte[]> payloads) {
-            records = new byte[(int) payload.cardinality()][];
+        PrebuiltRecords(ResolvedDataset dataset, ValueGenerator values) {
+            byte[][] payloads = values.allBytesValues(0);
+            records = new byte[payloads.length][];
             for (int rank = 0; rank < records.length; rank++) {
-                byte[] value = payloads.apply(rank);
-                byte[] record = new byte[value.length + 1];
+                byte[] record = new byte[payloads[rank].length + 1];
                 record[0] = MessageType.NORMAL;
-                System.arraycopy(value, 0, record, 1, value.length);
+                System.arraycopy(payloads[rank], 0, record, 1, payloads[rank].length);
                 records[rank] = record;
             }
+            // Reuse ValueGenerator's prebuilt RankSampler instead of rebuilding an identical alias table.
+            ranks = values.rankSampler(0);
         }
 
         /**
          * Only the payload dataset's shape qualifies: RAW, one non-null BYTES
-         * column with a cacheable number of values and no run lengths (a
+         * field with a cacheable number of values and no run lengths (a
          * held value would need per-producer state).
          */
         static boolean applies(ResolvedDataset dataset) {
-            if (dataset.format() != RecordFormat.RAW || dataset.columns().size() != 1) {
+            if (dataset.format() != DatasetFormat.RAW || dataset.fields().size() != 1) {
                 return false;
             }
-            ResolvedDataset.Column c = dataset.columns().get(0);
-            return c.type() == ColumnSpec.Type.BYTES && c.categorical() && !c.nullable()
-                    && c.runLength() == 1 && cacheable(c);
+            ResolvedDataset.Field c = dataset.fields().get(0);
+            return c.type() == FieldSpec.Type.BYTES && c.categorical() && !c.nullable()
+                    && c.runLength() == 1 && ValueGenerator.cacheable(c);
         }
 
-        /** The normal record carrying the payload of {@code rank}. */
-        byte[] normal(long rank) {
-            return records[(int) rank];
+        /** A normal record with a payload sampled from the producer's random stream. */
+        byte[] next(SplittableRandom rnd) {
+            return records[(int) ranks.next(rnd)];
         }
-    }
-
-    /** Wraps a deterministic rank -> value function with a lazily filled, shared cache. */
-    private static LongFunction<byte[]> cached(ResolvedDataset.Column c, LongFunction<byte[]> values) {
-        AtomicReferenceArray<byte[]> cache = new AtomicReferenceArray<>((int) c.cardinality());
-        return rank -> {
-            int i = (int) rank;
-            byte[] v = cache.get(i);
-            if (v == null) {
-                v = values.apply(rank);
-                cache.set(i, v);
-            }
-            return v;
-        };
     }
 }

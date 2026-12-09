@@ -20,11 +20,11 @@ baseWorkload:
   consumerGroupsPerTopic: 1
   consumersPerGroup: 1
   producerRate: 5000
-  messageDistributor: KEY_COLUMN
+  messageDistributor: KEY_FIELD
   dataset:
     preset: clicks
     format: JSON
-    keyColumn: user_id
+    keyField: user_id
   flink:
     # _dimster_key keeps the record key (user_id), so the output topic is
     # partitioned by user like the input.

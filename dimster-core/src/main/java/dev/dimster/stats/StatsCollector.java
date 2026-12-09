@@ -17,7 +17,8 @@ import org.HdrHistogram.Recorder;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 
 import dev.dimster.MessageType;
-import dev.dimster.datagen.RecordFormat;
+import dev.dimster.datagen.RecordValues;
+import dev.dimster.datagen.spec.DatasetFormat;
 import dev.dimster.flink.FlinkEmitTime;
 import dev.dimster.kafka.ConsumerCallback;
 import dev.dimster.worker.commands.CountersStats;
@@ -248,29 +249,13 @@ public class StatsCollector implements ConsumerCallback {
     }
 
     @Override
-    public void messageReceived(byte[] payload, RecordFormat format, String topic, int partition,
+    public void messageReceived(Object payload, DatasetFormat format, String topic, int partition,
                                 long publishTimestampMillis, Instant deliveryTime, Instant processingStartTime) {
-        if (format.typeOf(payload) == MessageType.PROBE) {
+        if (RecordValues.typeOf(format, payload) == MessageType.PROBE) {
             probesReceived.increment();
             return;
         }
-        recordNonProbeMessage(payload.length, topic, partition, publishTimestampMillis, deliveryTime, processingStartTime);
-    }
-
-    @Override
-    public void messageReceived(ByteBuffer payload, RecordFormat format, String topic, int partition,
-                                long publishTimestampMillis, Instant deliveryTime, Instant processingStartTime) {
-        if (format.typeOfBuffer(payload) == MessageType.PROBE) {
-            probesReceived.increment();
-            return;
-        }
-        int payloadSize = payload != null ? payload.remaining() : 0;
-        recordNonProbeMessage(payloadSize, topic, partition, publishTimestampMillis, deliveryTime, processingStartTime);
-    }
-
-    private void recordNonProbeMessage(int payloadSize, String topic, int partition,
-                                       long publishTimestampMillis, Instant deliveryTime, Instant processingStartTime) {
-        messageReceived(payloadSize, publishTimestampMillis, deliveryTime, processingStartTime);
+        messageReceived(RecordValues.sizeOf(payload), publishTimestampMillis, deliveryTime, processingStartTime);
 
         if (perPartitionEnabled) {
             String key = topicPartitionKey(topic, partition);
@@ -304,8 +289,8 @@ public class StatsCollector implements ConsumerCallback {
 
     @Override
     public void partitionBatchReceived(String topic, int partition,
-                                       List<ConsumerRecord<String, ByteBuffer>> records,
-                                       RecordFormat format, Instant deliveryTime,
+                                       List<ConsumerRecord<String, Object>> records,
+                                       DatasetFormat format, Instant deliveryTime,
                                        boolean checkFlinkEmitTime) {
         int size = records.size();
         if (size == 0) {
@@ -329,15 +314,15 @@ public class StatsCollector implements ConsumerCallback {
 
         try (ShardedRecorder.Batch e2eBatch = endToEndLatencyRecorder.openBatch()) {
             for (int i = 0; i < size; i++) {
-                ConsumerRecord<String, ByteBuffer> record = records.get(i);
-                ByteBuffer payload = record.value();
-                if (format.typeOfBuffer(payload) == MessageType.PROBE) {
+                ConsumerRecord<String, Object> record = records.get(i);
+                Object payload = record.value();
+                if (RecordValues.typeOf(format, payload) == MessageType.PROBE) {
                     batchProbes++;
                     continue;
                 }
 
                 batchMsgs++;
-                batchBytes += (payload != null ? payload.remaining() : 0);
+                batchBytes += RecordValues.sizeOf(payload);
 
                 long publishTimestampMillis = record.timestamp();
                 long latencyMicros = deliveryMicros - publishTimestampMillis * 1_000L;
@@ -414,18 +399,9 @@ public class StatsCollector implements ConsumerCallback {
     }
 
     @Override
-    public void flinkRecordReceived(byte[] payload, RecordFormat format, long publishTimestampMillis,
+    public void flinkRecordReceived(Object payload, DatasetFormat format, long publishTimestampMillis,
                                     long flinkEmitMicros, Instant processingStartTime) {
-        if (format.typeOf(payload) == MessageType.PROBE) {
-            return;
-        }
-        recordFlinkLatencies(publishTimestampMillis, flinkEmitMicros, instantToMicros(processingStartTime));
-    }
-
-    @Override
-    public void flinkRecordReceived(ByteBuffer payload, RecordFormat format, long publishTimestampMillis,
-                                    long flinkEmitMicros, Instant processingStartTime) {
-        if (format.typeOfBuffer(payload) == MessageType.PROBE) {
+        if (RecordValues.typeOf(format, payload) == MessageType.PROBE) {
             return;
         }
         recordFlinkLatencies(publishTimestampMillis, flinkEmitMicros, instantToMicros(processingStartTime));

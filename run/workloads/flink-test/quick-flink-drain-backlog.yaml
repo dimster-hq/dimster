@@ -2,9 +2,9 @@
 # the job and the consumers together and measures how long Flink plus the
 # consumers take to catch up end to end.
 #
-# The drain counts one output record per input record, so drain-backlog
-# needs a non-filtering query (projections and transformations). A filter
-# would keep the drain waiting until drainTimeoutMinutes.
+# The drain counts one output record per input record, so this query must not
+# filter. For a filtering query, set drainIdleSeconds: see
+# quick-flink-drain-backlog-filter.yaml.
 name: Quick Flink drain backlog
 
 engineConfig:

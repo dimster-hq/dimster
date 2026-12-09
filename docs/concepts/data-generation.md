@@ -11,13 +11,20 @@ This page explains how the generator works. The field reference is in [Workload 
 Every record Dimster produces conceptually has the schema, split into two parts:
 
 1. A `_dimster` byte[] field which encodes fields needed for Dimster functionality, such as the message type, sequence number in correctness mode etc.
-2. The remaining fields are the dataset's columns. By default, it is another byte[].
+2. The remaining fields are the dataset's fields. By default, it is another byte[].
 
-Avro and JSON formats are supported.
+The `format` says how records are encoded: `AVRO` or `JSON` bytes.
 
-## Column recipes
+### Where records are encoded
 
-Common column definitions, ready to copy into a dataset's `columns`. All of them are in `run/workloads/datagen-test/datagen-column-recipes.yaml`, a small runnable workload that prints its records (`printContents`), so you can see the values for yourself.
+- **`AVRO` and `JSON`**: the producer loop encodes each record before `send()`, and the Kafka client sends the bytes as an opaque value (`ByteArraySerializer`). Consumers decode every record into a row (`DatasetRow`) with a value deserializer, as an application would, unless `dimster.decode: false` is set in the consumer config, in which case they only read the `_dimster` header. Avro is decoded by Dimster's own decoder and JSON with Jackson's streaming parser. Byte rates count the encoded length either way.
+- **RAW** (the default payload dataset, used only without a `dataset`): the header followed by opaque payload bytes. Consumers only read the header.
+
+In code, `datagen/spec` holds the workload configuration and its resolution, `datagen/generate` generates field values without knowing any format, `datagen/encoded` encodes and decodes bytes, and `datagen/row` holds rows. `DatasetGenerator` puts them together: it gives each producer a `RecordGenerator`, which streams generated values into an encoder (`AVRO`, `JSON`, RAW).
+
+## Field recipes
+
+Common field definitions, ready to copy into a dataset's `fields`. All of them are in `run/workloads/datagen-test/datagen-field-recipes.yaml`, a small runnable workload that prints its records (`printContents`), so you can see the values for yourself.
 
 ### Numbers
 
@@ -40,7 +47,7 @@ request_id:  {type: STRING, kind: UUID}                           # a fresh UUID
 sku:         {type: STRING, kind: ALPHANUMERIC, length: [10, 10], cardinality: 500}       # 500 distinct 10-character codes
 ```
 
-With a `cardinality`, an integer column draws that many distinct values from `[min, max]`, spread pseudo-randomly through the range (`scramble: false` would make them `min`, `min + 1`, ...).
+With a `cardinality`, an integer field draws that many distinct values from `[min, max]`, spread pseudo-randomly through the range (`scramble: false` would make them `min`, `min + 1`, ...).
 
 ### A fixed set of values
 
@@ -60,7 +67,7 @@ signup_time: {type: LONG, min: 1577836800000, max: 1735603200000} # 2020-01-01 t
 birth_day:   {type: INT, min: -7305, max: 13148}                  # 1950-01-01 to 2005-12-31 (days since 1970-01-01)
 ```
 
-There is no date type: dates are numbers. `TIMESTAMP` is the producer's clock at send time, which suits event times. For other dates, use a `LONG` range of epoch milliseconds or an `INT` range of days since 1970-01-01. In Avro, `TIMESTAMP` columns carry the `timestamp-millis` logical type; the others are plain longs and ints.
+There is no date type: dates are numbers. `TIMESTAMP` is the producer's clock at send time, which suits event times. For other dates, use a `LONG` range of epoch milliseconds or an `INT` range of days since 1970-01-01. In Avro, `TIMESTAMP` fields carry the `timestamp-millis` logical type; the others are plain longs and ints.
 
 ### People and places
 
@@ -72,7 +79,7 @@ city:    {type: STRING, kind: CITY, distribution: ZIPF, skew: 1.0}   # most-popu
 country: {type: STRING, kind: COUNTRY, cardinality: 20}              # the 20 most-populous countries
 ```
 
-A dictionary kind with a `cardinality` uses the first (most frequent) entries of its dictionary. Columns are independent, so a row's `email` does not match its `name`.
+A dictionary kind with a `cardinality` uses the first (most frequent) entries of its dictionary. Fields are independent, so a row's `email` does not match its `name`.
 
 ### Text and web
 
@@ -91,7 +98,7 @@ coupon: {type: STRING, kind: ALPHANUMERIC, length: [8, 8], cardinality: 50, null
 region: {type: STRING, values: [north, south, east, west], runLength: 100}                 # changes every 100 records
 ```
 
-`nullRate` works on any column type. `runLength` holds each value for that many consecutive records on a producer (see [Clustering](#clustering)).
+`nullRate` works on any field type. `runLength` holds each value for that many consecutive records on a producer (see [Clustering](#clustering)).
 
 ### Example output
 
@@ -104,28 +111,28 @@ Two records from the recipes workload, as printed with `printContents`:
 
 ## How values are generated
 
-Each producer thread has its own generator, seeded from the dataset `seed` and the producer's name, and streams one value per column straight into the record encoder. Per column:
+Each producer thread has its own generator, seeded from the dataset `seed` and the producer's name, and streams one value per field straight into the record encoder. Per field:
 
 1. With probability `nullRate` the value is null.
 2. Otherwise, if the current value has been held for `runLength` rows, a new one is sampled; otherwise the current value repeats.
 
-Sampling depends on the column:
+Sampling depends on the field:
 
-- **Categorical columns** (those with a `cardinality`, a `values` list or a dictionary kind) sample a **rank** in `[0, cardinality)` using the column's `distribution` (uniform or Zipf), then map the rank to a value.
+- **Categorical fields** (those with a `cardinality`, a `values` list or a dictionary kind) sample a **rank** in `[0, cardinality)` using the field's `distribution` (uniform or Zipf), then map the rank to a value.
 - **Ranges** (numbers without a cardinality) draw a value from `[min, max]`, uniformly or normally, rounded to `scale` decimal places for doubles.
 - **Timestamps** are the producer's wall clock minus a random jitter; **sequences** are a per-producer counter.
 
 ### Cardinality is global
 
-The rank-to-value mapping is a pure function of the dataset seed, the column name and the rank. It does not depend on the producer, so rank 17 of `customer_name` is the same name on every producer, on every worker and in every run with the same seed. That is what makes `cardinality` the number of distinct values in the whole topic, not per producer.
+The rank-to-value mapping is a pure function of the dataset seed, the field name and the rank. It does not depend on the producer, so rank 17 of `customer_name` is the same name on every producer, on every worker and in every run with the same seed. That is what makes `cardinality` the number of distinct values in the whole topic, not per producer.
 
-A column therefore never produces more than `cardinality` distinct values. For integers, distinct ranks always map to distinct values (the mapping into `[min, max]` is a permutation when the domain fits in 31 bits, and a 64-bit hash beyond that). For composite string kinds two ranks can occasionally map to the same value, which is negligible when the kind's value space is much larger than the cardinality; Dimster rejects a cardinality larger than the value space (for example 10,000 distinct `CITY` values from a 1,000-entry dictionary).
+A field therefore never produces more than `cardinality` distinct values. For integers, distinct ranks always map to distinct values (the mapping into `[min, max]` is a permutation when the domain fits in 31 bits, and a 64-bit hash beyond that). For composite string kinds two ranks can occasionally map to the same value, which is negligible when the kind's value space is much larger than the cardinality; Dimster rejects a cardinality larger than the value space (for example 10,000 distinct `CITY` values from a 1,000-entry dictionary).
 
 ### Skew
 
 With `distribution: ZIPF`, rank 0 is the most frequent value and the probability of rank `k` is proportional to `1 / (k + 1)^skew`. For integers, `scramble` (on by default) maps ranks to pseudo-random values, so the hottest customer isn't customer 0; turn it off to make the most frequent values the smallest, which can matter for range filters.
 
-A key column (`keyColumn` with `messageDistributor: KEY_COLUMN`) makes the record key follow a column, so key and partition skew follow that column's distribution.
+A key field (`keyField` with `messageDistributor: KEY_FIELD`) makes the record key follow a field, so key and partition skew follow that field's distribution.
 
 ### Clustering
 
@@ -133,22 +140,23 @@ A key column (`keyColumn` with `messageDistributor: KEY_COLUMN`) makes the recor
 
 ## Realistic values
 
-String columns can be random alphanumerics, but realistic text compresses very differently from random characters, so the generator ships frequency-ordered dictionaries:
+String fields can be random alphanumerics, but realistic text compresses very differently from random characters, so the generator ships frequency-ordered dictionaries:
 
 - first and last names from the US Census, cities and countries from GeoNames ordered by population, and English words by frequency in public-domain books (see `dimster-core/src/main/resources/datagen/dict/SOURCES.md`);
 - street names, domains, email domains and user agents, written by hand.
 
-Dictionary kinds (`FIRST_NAME`, `CITY`, `WORD`...) map rank `r` to dictionary entry `r`. Because the dictionaries are in frequency order, a Zipf distribution produces realistic frequencies: "Smith" is the most common last name. Composite kinds (`FULL_NAME`, `STREET_ADDRESS`, `EMAIL`, `URL`, `SENTENCE`) build each value from dictionary parts, picking parts with a Zipf skew, using a random generator seeded by the rank, so a rank always yields the same address. `values` with `weights` covers enum-like columns such as event types or order statuses.
+Dictionary kinds (`FIRST_NAME`, `CITY`, `WORD`...) map rank `r` to dictionary entry `r`. Because the dictionaries are in frequency order, a Zipf distribution produces realistic frequencies: "Smith" is the most common last name. Composite kinds (`FULL_NAME`, `STREET_ADDRESS`, `EMAIL`, `URL`, `SENTENCE`) build each value from dictionary parts, picking parts with a Zipf skew, using a random generator seeded by the rank, so a rank always yields the same address. `values` with `weights` covers enum-like fields such as event types or order statuses.
 
-Columns are generated independently: in the `orders` preset the customer name does not follow `customer_id`. Cross-column correlations are not modelled.
+Fields are generated independently: in the `orders` preset the customer name does not follow `customer_id`. Cross-field correlations are not modelled.
 
 ## Presets
 
-| Preset | Columns | Shape | Avro / JSON bytes per record |
+| Preset | Fields | Shape | Avro / JSON bytes per record |
 |---|---|---|---|
 | `clicks` | 12 | Clickstream events: Zipf users and pages, UUID sessions, user agents, a 35%-null referrer | ~280 / ~460 |
 | `orders` | 15 | E-commerce orders: customer names, emails and addresses, a skewed product catalogue, weighted statuses, mostly-null discount codes | ~130 / ~380 |
 | `taxi` | 19 | Trips shaped like NYC TLC yellow-taxi records: small integer codes, 265 skewed zones, money amounts with two decimals | ~90 / ~410 |
+| `wide50` | 50 | A synthetic wide table for measuring partial reads: fields grouped by width and named by group (`l01`-`l14` longs, `i01`-`i10` ints, `d01`-`d05` doubles, `b01`-`b04` booleans, `c01`-`c08` short strings, `m01`-`m03` UUID, URL and email, `t01`-`t02` long text), a clustered `bucket` field (0-99, held for `runLength` rows) and an unclustered `r01` (0-99). The two text fields are about half the bytes | ~590 / ~1070 |
 
 For a feel of how much the data matters: compressing 64 KB batches of each preset in-process gives these ratios (uncompressed / compressed):
 
@@ -160,6 +168,8 @@ For a feel of how much the data matters: compressing 64 KB batches of each prese
 | orders, JSON | 4.8 | 3.2 |
 | taxi, Avro | 2.8 | 2.0 |
 | taxi, JSON | 10.4 | 6.0 |
+| wide50, Avro | 1.6 | 1.3 |
+| wide50, JSON | 2.6 | 1.6 |
 
 ### Where presets are defined
 
@@ -170,17 +180,18 @@ Each preset is a YAML file in `dimster-core/src/main/resources/datagen/presets/`
 | `clicks` | `dimster-core/src/main/resources/datagen/presets/clicks.yaml` |
 | `orders` | `dimster-core/src/main/resources/datagen/presets/orders.yaml` |
 | `taxi` | `dimster-core/src/main/resources/datagen/presets/taxi.yaml` |
+| `wide50` | `dimster-core/src/main/resources/datagen/presets/wide50.yaml` |
 
-A preset file holds only a `columns:` map, in the same syntax as a workload's `dataset.columns`, so the files double as examples. When reviewing a workload that uses a preset, open its file to see the columns the workload starts from. The records then have:
+A preset file holds only a `fields:` map, in the same syntax as a workload's `dataset.fields`, so the files double as examples. When reviewing a workload that uses a preset, open its file to see the fields the workload starts from. The records then have:
 
-1. the preset's columns, in file order, with any inline column of the same name overriding it field by field (so sweeping one property needs only that property);
-2. then any inline columns the preset doesn't have, in workload order.
+1. the preset's fields, in file order, with any inline field of the same name overriding it property by property (so sweeping one property needs only that property);
+2. then any inline fields the preset doesn't have, in workload order.
 
-Overrides can change but not remove a preset column; see [Overriding Preset Columns](../reference/workloads.md#overriding-preset-columns) for an example and the details.
+Overrides can change but not remove a preset field; see [Overriding Preset Fields](../reference/workloads.md#overriding-preset-fields) for an example and the details.
 
 To see the result rather than work it out, run the workload with `engineConfig.printContents: true` at a low rate (see [Seeing the records](#seeing-the-records)).
 
-To add a preset, add `<name>.yaml` to that directory (names are lowercase letters, digits, `_` and `-`) and rebuild the image. The default `payload` dataset, used when a workload sets no `dataset`, is not a preset file: its one column depends on `messageSize` and the payload settings, so Dimster builds it in code (`DatasetResolver.payloadDataset`).
+To add a preset, add `<name>.yaml` to that directory (names are lowercase letters, digits, `_` and `-`) and rebuild the image. The default `payload` dataset, used when a workload sets no `dataset`, is not a preset file: its one field depends on `messageSize` and the payload settings, so Dimster builds it in code (`DatasetResolver.payloadDataset`).
 
 ## Sizes and results
 
@@ -198,13 +209,13 @@ PRODUCED topic=dimster-92nYCAk-0000 partition=0 offset=1 timestamp=1792509128577
 
 ## Performance
 
-A producer thread generates and encodes roughly 1 to 4 million rows per second, depending on the preset and format, so generation is not the bottleneck at realistic per-producer rates. String values of columns with up to 100,000 distinct values are cached once per worker and shared by its producer threads.
+A producer thread generates and encodes roughly 1 to 4 million rows per second, depending on the preset and format, so generation is not the bottleneck at realistic per-producer rates. String values of fields with up to 100,000 distinct values are cached once per worker and shared by its producer threads.
 
 ## Limitations
 
 - There is no date type (dates are epoch-based numbers), and `values` sets are strings only.
 - `NORMAL` always centres on the midpoint of `[min, max]`; the mean and spread can't be set separately.
-- Columns are independent; there are no cross-column correlations.
-- Timestamps follow the producer's wall clock, so rows are reproducible only for datasets without `TIMESTAMP` columns.
+- Fields are independent; there are no cross-field correlations.
+- Timestamps follow the producer's wall clock, so rows are reproducible only for datasets without `TIMESTAMP` fields.
 - `SEQUENCE` values are unique within a topic, not across topics.
 - `dataset` can't be changed with `dimster run --modify`.

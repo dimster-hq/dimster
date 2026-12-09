@@ -29,6 +29,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from generate_drain_backlog_charts import (
+    backlog_target_display,
     drain_table,
     find_disk_reads_file,
     load_disk_reads,
@@ -883,7 +884,7 @@ def build_compare_header(entries):
             secondary_timing = "".join(
                 f'<div class="meta-item"><span class="label">{name}:</span> '
                 f'<span class="value">{value}</span></div>'
-                for name, value in (("Backlog Size", f'{dc.get("backlogSizeGB", "")} GB'),
+                for name, value in (("Backlog Size", backlog_target_display(dc)),
                                     ("Reuse Backlog", dc.get("reuseBacklog", False)),
                                     ("Warm-up", dc.get("warmup", False))))
         else:

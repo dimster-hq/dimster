@@ -7,6 +7,7 @@ import dev.dimster.spi.kafka.ShareGroupInfo;
 import dev.dimster.spi.kafka.ShareGroupMember;
 import dev.dimster.spi.kafka.ShareGroupOffsetInfo;
 import org.apache.kafka.clients.admin.AdminClient;
+import org.apache.kafka.clients.admin.ListConsumerGroupOffsetsSpec;
 import org.apache.kafka.clients.admin.ListGroupsOptions;
 import org.apache.kafka.clients.admin.ListOffsetsResult;
 import org.apache.kafka.clients.admin.ListShareGroupOffsetsSpec;
@@ -81,6 +82,20 @@ public class V4_2_0Admin implements RawAdmin {
     public Map<TopicPartition, OffsetAndMetadata> committedOffsets(String groupId) {
         return unwrap(() -> admin.listConsumerGroupOffsets(groupId)
                 .partitionsToOffsetAndMetadata()
+                .get(ADMIN_OP_TIMEOUT_SECONDS, TimeUnit.SECONDS));
+    }
+
+    @Override
+    public Map<String, Map<TopicPartition, OffsetAndMetadata>> committedOffsets(Collection<String> groupIds) {
+        if (groupIds.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, ListConsumerGroupOffsetsSpec> specs = new LinkedHashMap<>(groupIds.size());
+        for (String groupId : groupIds) {
+            specs.putIfAbsent(groupId, new ListConsumerGroupOffsetsSpec());
+        }
+        return unwrap(() -> admin.listConsumerGroupOffsets(specs)
+                .all()
                 .get(ADMIN_OP_TIMEOUT_SECONDS, TimeUnit.SECONDS));
     }
 
@@ -175,18 +190,36 @@ public class V4_2_0Admin implements RawAdmin {
 
     @Override
     public Map<TopicPartition, Long> shareGroupLag(String groupId) {
-        // Server computes lag and exposes it via SharePartitionOffsetInfo.lag().
-        var spec = Map.of(groupId, new ListShareGroupOffsetsSpec());
-        var perGroup = unwrap(() -> admin.listShareGroupOffsets(spec)
-                .all()
-                .get(ADMIN_OP_TIMEOUT_SECONDS, TimeUnit.SECONDS));
-        var offsets = perGroup.get(groupId);
-        if (offsets == null) {
+        return shareGroupLag(List.of(groupId)).getOrDefault(groupId, Map.of());
+    }
+
+    @Override
+    public Map<String, Map<TopicPartition, Long>> shareGroupLag(Collection<String> groupIds) {
+        if (groupIds.isEmpty()) {
             return Map.of();
         }
-        var out = new LinkedHashMap<TopicPartition, Long>(offsets.size());
-        for (var e : offsets.entrySet()) {
-            out.put(e.getKey(), e.getValue().lag().orElse(0L));
+        // Server computes lag and exposes it via SharePartitionOffsetInfo.lag();
+        // batch every requested group into one multi-group listShareGroupOffsets RPC.
+        Map<String, ListShareGroupOffsetsSpec> specs = new LinkedHashMap<>(groupIds.size());
+        for (String groupId : groupIds) {
+            specs.putIfAbsent(groupId, new ListShareGroupOffsetsSpec());
+        }
+        var perGroup = unwrap(() -> admin.listShareGroupOffsets(specs)
+                .all()
+                .get(ADMIN_OP_TIMEOUT_SECONDS, TimeUnit.SECONDS));
+
+        Map<String, Map<TopicPartition, Long>> out = new LinkedHashMap<>(specs.size());
+        for (String groupId : specs.keySet()) {
+            var offsets = perGroup.get(groupId);
+            if (offsets == null || offsets.isEmpty()) {
+                out.put(groupId, Map.of());
+                continue;
+            }
+            var groupLag = new LinkedHashMap<TopicPartition, Long>(offsets.size());
+            for (var e : offsets.entrySet()) {
+                groupLag.put(e.getKey(), e.getValue().lag().orElse(0L));
+            }
+            out.put(groupId, groupLag);
         }
         return out;
     }

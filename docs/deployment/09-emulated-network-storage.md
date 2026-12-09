@@ -81,6 +81,7 @@ Both sit below the page cache, so cache hits stay fast and only reads and writes
 | Read / write IOPS cap | `--riops N` / `--wiops N` | `io.max` |
 | Read / write throughput cap | `--rbps SIZE` / `--wbps SIZE` | `io.max` (SIZE like `125M`, binary units) |
 | Reads only | `--reads-only` | No write latency and no write caps |
+| Readahead | `--read-ahead-kb N` / `--read-ahead-kb default` | The dm device's `read_ahead_kb` |
 
 A cap of `0` or `max` means none.
 
@@ -95,6 +96,10 @@ Profiles give starting points, and the flags above override them:
 The gp3 numbers match [cloud/eks-cli/README.md](../../cloud/eks-cli/README.md). AWS changes its limits from time to time, so check current figures for anything you publish.
 
 Other volume types and instance limits are just different flags. For example, an m6i.2xlarge's 312 MB/s EBS bandwidth limit is `--rbps 297M`, since that page's MB/s are decimal and `M` here is binary.
+
+Readahead is not part of the storage being emulated: it's the guest kernel's setting for the device, which the filesystem on the volume reads ahead with, so profiles leave it alone. A new volume has the kernel's default (128 KB unless the device reports an optimal I/O size), which is also the usual value for an EBS NVMe volume, but check the instances you're comparing against. `default` puts the kernel's value back. It applies to every buffered read on the volume, and the volume's other settings don't change it.
+
+The setting caps how far the kernel reads past what was asked for. It doesn't cap the read itself: a 1 MiB read is one 1 MiB I/O at any non-zero value. The cap also feeds the kernel's sequential-access detection. With 128 KB, 4 KiB reads 16 KiB apart through one open file are taken as a sequential stream and the whole file is read; with 16 KB they aren't. Avoid `0`. It turns readahead off, but it also makes the kernel read every buffered read one 4 KiB page at a time: a 1 MiB read becomes 256 I/Os, which an IOPS cap turns into a large slowdown. Use `4` for "almost no readahead". `check` uses direct I/O, so its numbers don't show readahead; compare the device's read bytes with the bytes the application reads instead. `status` shows the live value.
 
 ### Limitations
 
@@ -126,6 +131,7 @@ Run as root on Linux. On macOS, use `scripts/dm-delay/colima.sh` with the same a
 dm-delay.sh create NAME --size 400G --mount /mnt/dimster-ebs   # 0 ms, no caps, mounted
 dm-delay.sh set NAME --profile gp3                              # live, even while in use
 dm-delay.sh set NAME --profile gp3 --rbps 250M                  # profile plus overrides
+dm-delay.sh set NAME --read-ahead-kb 4                          # readahead cap (default to reset; avoid 0)
 dm-delay.sh check NAME                                          # measure latency, IOPS, throughput
 dm-delay.sh status [NAME]                                       # devices, tables, caps per cgroup
 dm-delay.sh down NAME                                           # detach, keeping the data

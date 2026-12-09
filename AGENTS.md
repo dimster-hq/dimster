@@ -18,6 +18,7 @@
 ## 3. Docs
 
 - Always write assuming word-wrap.
+- Analysing results or metrics: read `docs/reference/metrics-guide.md` first (where the data is, how to query snapshots, metric traps, how to add a metric).
 
 ## 4. Testing
 

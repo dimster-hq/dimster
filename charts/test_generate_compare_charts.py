@@ -374,6 +374,22 @@ class DrainCompareTest(unittest.TestCase):
         self.assertIn("Backlog Size:</span> <span class=\"value\">2.0 GB", page)
         self.assertNotIn("Test Duration:", page)
 
+    def test_header_shows_backlog_messages_when_configured(self):
+        import generate_drain_backlog_charts
+
+        with tempfile.TemporaryDirectory() as d:
+            entries = self.entries(d)
+            for _label, _path, data in entries:
+                data["config"]["drainBacklogConfig"]["backlogMessages"] = 85_000_000
+            configs, sections = generate_compare_charts.build_compare_chart_configs(entries)
+            page = generate_compare_charts.build_compare_html(entries, configs, sections)
+            single_configs, single_counts = generate_drain_backlog_charts.build_chart_configs(entries[0][2])
+            single_page = generate_drain_backlog_charts.build_html(entries[0][2], single_configs, single_counts)
+        self.assertIn("Backlog Size:</span> <span class=\"value\">85,000,000 msgs", page)
+        self.assertNotIn("2.0 GB", page)
+        self.assertIn("Backlog Size:</span> <span class=\"value\">85,000,000 msgs", single_page)
+        self.assertNotIn("2.0 GB", single_page)
+
     def test_a_run_and_a_drain_backlog_result_cannot_be_compared(self):
         with tempfile.TemporaryDirectory() as d:
             drain = self.entries(d)[0]

@@ -76,7 +76,7 @@ public class Checkpoint {
         if (checkpointFile.exists()) {
             try {
                 Files.delete(checkpointFile.toPath());
-                log.info("Checkpoint deleted: {}", checkpointFile.getPath());
+                log.debug("Checkpoint deleted: {}", checkpointFile.getPath());
             } catch (IOException e) {
                 log.warn("Failed to delete checkpoint file {}", checkpointFile.getPath(), e);
             }

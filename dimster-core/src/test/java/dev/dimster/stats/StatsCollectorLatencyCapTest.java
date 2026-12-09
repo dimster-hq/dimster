@@ -7,7 +7,7 @@ import java.time.Instant;
 import java.util.concurrent.TimeUnit;
 
 import dev.dimster.MessageType;
-import dev.dimster.datagen.RecordFormat;
+import dev.dimster.datagen.spec.DatasetFormat;
 import dev.dimster.worker.commands.PeriodStats;
 import org.HdrHistogram.Histogram;
 import org.junit.Test;
@@ -50,7 +50,7 @@ public class StatsCollectorLatencyCapTest {
         Instant received = Instant.ofEpochMilli(PUBLISH_MILLIS)
                 .plusNanos(TimeUnit.MICROSECONDS.toNanos(latencyMicros));
 
-        stats.messageReceived(NORMAL, RecordFormat.RAW, "reused-topic", 0,
+        stats.messageReceived(NORMAL, DatasetFormat.RAW, "reused-topic", 0,
                 PUBLISH_MILLIS, received, received);
 
         PeriodStats period = stats.snapshotAndReset();
@@ -70,7 +70,7 @@ public class StatsCollectorLatencyCapTest {
         Instant received = Instant.ofEpochMilli(PUBLISH_MILLIS)
                 .plusNanos(TimeUnit.MICROSECONDS.toNanos(2 * latencyMicros));
 
-        stats.flinkRecordReceived(NORMAL, RecordFormat.RAW, PUBLISH_MILLIS, emitMicros, received);
+        stats.flinkRecordReceived(NORMAL, DatasetFormat.RAW, PUBLISH_MILLIS, emitMicros, received);
 
         PeriodStats period = stats.snapshotAndReset();
         assertLatency(period.producerToFlinkLatency);

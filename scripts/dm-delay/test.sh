@@ -66,6 +66,25 @@ in_range() { [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]; }
 
 devno() { cat "/sys/class/block/$(basename "$(readlink -f "/dev/mapper/dimster-$name")")/dev"; }
 
+dm_sysfs() { echo "/sys/class/block/$(basename "$(readlink -f "/dev/mapper/dimster-$name")")"; }
+
+read_ahead_kb() { cat "$(dm_sysfs)/queue/read_ahead_kb"; }
+
+# Sectors the volume's device has read (field 3 of its stat).
+device_read_sectors() { awk '{print $3}' "$(dm_sysfs)/stat"; }
+
+# Sectors the device reads for 1 MiB (2048 sectors) of buffered 4 KiB reads
+# of the data file, from a cold cache: the file's pages are dropped first,
+# and only its. Readahead ramps up from a small window, so with a large
+# read_ahead_kb this reads about twice what is requested.
+buffered_read_sectors() {
+  local before
+  "$direct_dd" if="$mnt/data" iflag=nocache count=0 status=none
+  before="$(device_read_sectors)"
+  "$direct_dd" if="$mnt/data" of=/dev/null bs=4k count=256 skip=1024 status=none
+  echo $(($(device_read_sectors) - before))
+}
+
 [ "$(id -u)" -eq 0 ] || { echo "test.sh: run as root (or colima.sh test)" >&2; exit 1; }
 mkdir "$cg"
 
@@ -106,6 +125,28 @@ else
   fail "check: $out"
 fi
 
+echo "== readahead"
+orig_ra="$(read_ahead_kb)"
+dmd set "$name" --profile none --read-ahead-kb 16 >/dev/null
+if [ "$(read_ahead_kb)" = 16 ]; then pass "read-ahead-kb 16 is set on the device"; else fail "read_ahead_kb is $(read_ahead_kb), want 16"; fi
+dmd set "$name" --profile gp3 >/dev/null
+if [ "$(read_ahead_kb)" = 16 ]; then pass "read-ahead-kb survives a table reload"; else fail "after --profile gp3 read_ahead_kb is $(read_ahead_kb), want 16"; fi
+dmd set "$name" --profile none --read-ahead-kb 0 >/dev/null
+sectors="$(buffered_read_sectors)"
+if in_range "$sectors" 1 2200; then pass "read-ahead-kb 0 reads ${sectors} sectors for 2048 requested"; else fail "read-ahead-kb 0 read ${sectors} sectors (want 1-2200)"; fi
+dmd set "$name" --read-ahead-kb 1024 >/dev/null
+sectors="$(buffered_read_sectors)"
+if [ "$sectors" -ge 3072 ]; then pass "read-ahead-kb 1024 reads ${sectors} sectors for 2048 requested"; else fail "read-ahead-kb 1024 read ${sectors} sectors (want >= 3072)"; fi
+dmd set "$name" --read-ahead-kb default >/dev/null
+# captured first: grep -q exits at the match, failing the pipe under pipefail
+out="$(dmd status "$name")"
+if [ "$(read_ahead_kb)" = "$orig_ra" ] && grep -q "read_ahead_kb: $orig_ra (kernel default)" <<<"$out"; then
+  pass "read-ahead-kb default restores ${orig_ra} KB"
+else
+  fail "after default read_ahead_kb is $(read_ahead_kb), want $orig_ra"
+fi
+dmd set "$name" --profile gp3 --reads-only >/dev/null
+
 echo "== node-mount"
 if command -v docker >/dev/null 2>&1; then
   node="dm-delay-test-node-$$"
@@ -128,12 +169,14 @@ else
 fi
 
 echo "== down and up"
+dmd set "$name" --read-ahead-kb 16 >/dev/null
 dmd down "$name" >/dev/null
 if ! findmnt -n "$mnt" >/dev/null && ! [ -e "/dev/mapper/dimster-$name" ]; then pass "down unmounts and removes the device"; else fail "down left the volume attached"; fi
 if ! grep -q "riops=3000" "$cg/io.max" 2>/dev/null; then pass "down clears the caps"; else fail "down left caps: $(cat "$cg/io.max")"; fi
 dmd up "$name" >/dev/null
 if [ "$(sha256sum "$mnt/data" | cut -d' ' -f1)" = "$sha" ]; then pass "data survives down/up"; else fail "data changed across down/up"; fi
 if grep -q "^$(devno) rbps=131072000 wbps=max riops=3000 wiops=max" "$cg/io.max"; then pass "up re-applies the caps"; else fail "after up io.max: $(cat "$cg/io.max")"; fi
+if [ "$(read_ahead_kb)" = 16 ]; then pass "up re-applies read-ahead-kb"; else fail "after up read_ahead_kb is $(read_ahead_kb), want 16"; fi
 
 echo "== pv-yaml"
 yaml="$(dmd pv-yaml "$name" --node test-node --size 1Gi --count 2)"

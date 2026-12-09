@@ -18,6 +18,9 @@ public class DrainBacklogDimensions {
     /** Size of backlog to build before draining (in GB). Supports fractions, e.g. 0.05 = 50MB. */
     public List<Double> backlogSizeGB;
 
+    /** Target backlog size in messages (summed across consumer groups). Overrides backlogSizeGB when > 0. */
+    public List<Long> backlogMessages;
+
     /** Producer rate during drain phase. -1 means producers are paused. */
     public List<Integer> backlogProducerRate;
 
@@ -29,6 +32,9 @@ public class DrainBacklogDimensions {
 
     /** Maximum time to wait for drain to complete (minutes). 0 means no limit. */
     public List<Integer> drainTimeoutMinutes;
+
+    /** Seconds without a message after which the drain ends. 0 disables it. */
+    public List<Integer> drainIdleSeconds;
 
     /**
      * Validate that all non-null, multi-element lists have the same length.
@@ -43,6 +49,8 @@ public class DrainBacklogDimensions {
         String firstField = null;
         n = checkField(scenarioName, "backlogSizeGB", backlogSizeGB, n, firstField);
         if (n > 1 && firstField == null) firstField = "backlogSizeGB";
+        n = checkField(scenarioName, "backlogMessages", backlogMessages, n, firstField);
+        if (n > 1 && firstField == null) firstField = "backlogMessages";
         n = checkField(scenarioName, "backlogProducerRate", backlogProducerRate, n, firstField);
         if (n > 1 && firstField == null) firstField = "backlogProducerRate";
         n = checkField(scenarioName, "buildRate", buildRate, n, firstField);
@@ -50,6 +58,8 @@ public class DrainBacklogDimensions {
         n = checkField(scenarioName, "sampleRateMillis", sampleRateMillis, n, firstField);
         if (n > 1 && firstField == null) firstField = "sampleRateMillis";
         n = checkField(scenarioName, "drainTimeoutMinutes", drainTimeoutMinutes, n, firstField);
+        if (n > 1 && firstField == null) firstField = "drainTimeoutMinutes";
+        n = checkField(scenarioName, "drainIdleSeconds", drainIdleSeconds, n, firstField);
     }
 
     private static int checkField(String scenarioName, String fieldName, List<?> list,

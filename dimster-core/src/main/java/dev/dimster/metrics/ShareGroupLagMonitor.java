@@ -99,17 +99,12 @@ public class ShareGroupLagMonitor implements AutoCloseable {
     }
 
     private void poll() {
+        if (groupTopics.isEmpty()) {
+            return;
+        }
         try {
-            var newSnapshot = new LinkedHashMap<String, Map<TopicPartition, Long>>();
-
-            for (var entry : groupTopics.entrySet()) {
-                String group = entry.getKey();
-                // RawAdmin computes lag server-side and returns the per-partition map.
-                // One admin call per group, same as the original implementation.
-                newSnapshot.put(group, admin.shareGroupLag(group));
-            }
-
-            lagSnapshot = newSnapshot;
+            // Single batched admin call across all monitored share groups.
+            lagSnapshot = admin.shareGroupLag(groupTopics.keySet());
         } catch (Exception e) {
             // Keep the previous snapshot on failure so metrics don't disappear
             log.warn("Failed to poll share group lag: {}", e);

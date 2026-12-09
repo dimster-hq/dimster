@@ -1086,6 +1086,45 @@ data:
           "targets": [
             { "expr": "sum(client_consumer_partitions_revoked_count)", "legendFormat": "revoked total" }
           ]
+        },
+        {
+          "title": "Consumer Fetched Bytes (rate/s)",
+          "description": "Record bytes the consumers received in fetch responses (bytes-consumed), and all bytes read from their sockets",
+          "type": "timeseries",
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 258
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "Bps",
+              "min": 0,
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 10,
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": []
+          },
+          "targets": [
+            {
+              "expr": "sum(rate(kafka_consumer_fetch_manager_metrics_bytes_consumed_total{topic=\"\"}[1m]))",
+              "legendFormat": "record bytes fetched"
+            },
+            {
+              "expr": "sum(kafka_consumer_metrics_incoming_byte_rate)",
+              "legendFormat": "socket bytes in"
+            }
+          ]
         }
       ],
       "refresh": "10s",
@@ -1352,10 +1391,66 @@ data:
           ]
         },
         {
+          "title": "Network Processor Idle % (per processor)",
+          "description": "Idle fraction of each client listener's network processor threads: the time each processor's selector spends waiting for socket I/O. Time blocked in a file read during a send counts as busy, so one processor near 0 with the others near 1 means the sends are concentrated on that processor. Kafka's own per-processor IdlePercent isn't used: with broker and controller in one process it reports the controller's processors. It is wall-clock time, so on a CPU-starved broker a thread waiting to be scheduled counts as idle.",
+          "type": "timeseries",
+          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 31},
+          "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit",
+              "min": 0,
+              "max": 1,
+              "custom": {"drawStyle": "line", "lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": true}
+            },
+            "overrides": []
+          },
+          "targets": [
+            {"expr": "clamp_max(rate(kafka_server_socketservermetrics_io_wait_time_ns_total{listener!=\"CONTROLLER\", instance=~\"$instance\"}[1m]) / 1e9 or kafka_server_socketservermetrics_io_wait_ratio{listener!=\"CONTROLLER\", instance=~\"$instance\"}, 1)", "legendFormat": "{{listener}} p{{processor}} {{instance}}"}
+          ]
+        },
+        {
+          "title": "Network Processor Outgoing Bytes",
+          "description": "Response bytes written by each network processor, per client listener (every listener but CONTROLLER)",
+          "type": "timeseries",
+          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 31},
+          "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+          "fieldConfig": {
+            "defaults": {
+              "unit": "Bps",
+              "min": 0,
+              "custom": {"drawStyle": "line", "lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": true}
+            },
+            "overrides": []
+          },
+          "targets": [
+            {"expr": "kafka_server_socketservermetrics_outgoing_byte_rate{listener!=\"CONTROLLER\", instance=~\"$instance\"}", "legendFormat": "{{listener}} p{{processor}} {{instance}}"}
+          ]
+        },
+        {
+          "title": "Network Processor Connections",
+          "description": "Open connections on each network processor, per client listener (every listener but CONTROLLER)",
+          "type": "timeseries",
+          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 31},
+          "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "min": 0,
+              "custom": {"drawStyle": "line", "lineWidth": 1, "fillOpacity": 10, "showPoints": "never", "spanNulls": true}
+            },
+            "overrides": []
+          },
+          "targets": [
+            {"expr": "kafka_server_socketservermetrics_connection_count{listener!=\"CONTROLLER\", instance=~\"$instance\"}", "legendFormat": "{{listener}} p{{processor}} {{instance}}"},
+            {"expr": "kafka_server_socketservermetrics_request_rate{listener!=\"CONTROLLER\", instance=~\"$instance\"}", "legendFormat": "req/s {{listener}} p{{processor}} {{instance}}"}
+          ]
+        },
+        {
           "title": "Response Queue Time Mean (ms)",
           "description": "Mean time a response waits for its connection's network processor to pick it up, over the last minute \u2014 the clearest broker-measured sign of network thread saturation. Produce and FetchConsumer only: both are served by the broker alone, whereas Fetch also counts the KRaft voters' fetches.",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 31},
+          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 39},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1373,7 +1468,7 @@ data:
           "title": "Response Send Time Mean (ms)",
           "description": "Mean time to write a response to the socket, over the last minute. Spans several processor loop passes when the response is large, so it rises with busy processors but also with slow clients or a saturated network link. Produce and FetchConsumer only (Fetch also counts the KRaft voters' fetches).",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 31},
+          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 39},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1391,7 +1486,7 @@ data:
           "title": "Produce Latency Outside the Broker (ms)",
           "description": "The Dimster producers' request latency to each broker minus the broker's own Produce total time, both averaged over about a minute. What remains is time the broker doesn't measure: network round trip, time unread on a busy network processor, waiting behind the connection's previous in-flight request (a connection has one request in the broker at a time), and client-side send and read delay. A rise while the network round trip stays flat means requests are backing up before the broker reads them. Shows data only while Dimster producers run.",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 31},
+          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 39},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1409,7 +1504,7 @@ data:
           "title": "Request Handler Avg Idle %",
           "description": "Fraction of time the broker's request handler threads are idle \u2014 values approaching 0 indicate request handler saturation. BrokerRequestHandlerAvgIdlePercent where Kafka exports it, else the aggregate RequestHandlerAvgIdlePercent, which with broker and controller in one process also averages in the controller's handlers, nearly always idle. Wall-clock based: when the broker is short of CPU, threads waiting to run count as idle.",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 39},
+          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 47},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1431,7 +1526,7 @@ data:
           "title": "Request Queue Time Mean (ms)",
           "description": "Mean time a request waits in the request queue for a handler thread, over the last minute \u2014 request handler saturation in time. Charted in place of Kafka's RequestQueueSize, which with broker and controller in one process reports the controller's queue, and which can't exceed the number of connections anyway: the broker holds one request per connection at a time. Produce and FetchConsumer only (Fetch also counts the KRaft voters' fetches).",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 39},
+          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 47},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1449,7 +1544,7 @@ data:
           "title": "Acceptor Blocked %",
           "description": "Fraction of time each client listener's acceptor is blocked handing new connections to a network processor whose new-connection queue (20 deep) is full, or waiting on a connection quota. Non-zero only with connection churn, so mostly 0 for long-lived clients.",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 39},
+          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 47},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1468,7 +1563,7 @@ data:
           "title": "CPU Throttled % (cgroup)",
           "description": "Share of CFS periods in which each broker pod was throttled by its CPU limit. Throttled time counts as idle in the idle and busy panels above, so check here when they look healthy but latency rises. Empty unless monitoring.cgroupMetrics is on and the pod has a CPU limit. Keyed by pod, so the Broker filter doesn't apply.",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 12, "x": 0, "y": 47},
+          "gridPos": {"h": 8, "w": 12, "x": 0, "y": 55},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1487,7 +1582,7 @@ data:
           "title": "Memory Pool (Network Buffers)",
           "description": "Network buffer pool usage \u2014 high used values indicate network memory pressure. The pool is bounded only with queued.max.request.bytes set. Caveat: with broker and controller in one process, both register it and the controller's, nearly always idle, is the one exported.",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 12, "x": 12, "y": 47},
+          "gridPos": {"h": 8, "w": 12, "x": 12, "y": 55},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1501,11 +1596,11 @@ data:
             {"expr": "kafka_network_socketserver_memorypoolavailable_value{instance=~\"$instance\"}", "legendFormat": "available {{instance}}"}
           ]
         },
-        {"title": "Produce Request Performance", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 55}, "collapsed": false},
+        {"title": "Produce Request Performance", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 63}, "collapsed": false},
         {
           "title": "Produce - Total Time (ms)",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 56},
+          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 64},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1524,7 +1619,7 @@ data:
           "title": "Produce - Time Breakdown Mean (ms)",
           "description": "Average time spent in each phase of a Produce request",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 56},
+          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 64},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1545,7 +1640,7 @@ data:
           "title": "Produce - Queue & Remote Time p99 (ms)",
           "description": "p99 queue wait and remote (replica ack) time \u2014 the two biggest contributors to tail latency",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 56},
+          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 64},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1561,11 +1656,11 @@ data:
             {"expr": "avg(kafka_network_requestmetrics_responsesendtimems_99thpercentile{request=\"Produce\", instance=~\"$instance\"})", "legendFormat": "Response Send p99"}
           ]
         },
-        {"title": "Fetch Request Performance", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 64}, "collapsed": false},
+        {"title": "Fetch Request Performance", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 72}, "collapsed": false},
         {
           "title": "FetchConsumer - Total Time (ms)",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 65},
+          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 73},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1583,7 +1678,7 @@ data:
         {
           "title": "FetchConsumer - Time Breakdown Mean (ms)",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 65},
+          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 73},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1604,7 +1699,7 @@ data:
           "title": "FetchFollower - Total Time (ms)",
           "description": "Replication fetch performance \u2014 high values indicate slow followers. Mean per 1-minute window. With broker and controller in one process, FetchFollower also counts the KRaft voters' fetches to the quorum leader (long polls), which hold the mean up when replication is light.",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 65},
+          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 73},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1619,11 +1714,11 @@ data:
             {"expr": "avg(kafka_network_requestmetrics_totaltimems_999thpercentile{request=\"FetchFollower\", instance=~\"$instance\"})", "legendFormat": "p99.9"}
           ]
         },
-        {"title": "Replication", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 73}, "collapsed": false},
+        {"title": "Replication", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 81}, "collapsed": false},
         {
           "title": "Under-Replicated Partitions",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 74},
+          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 82},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1642,7 +1737,7 @@ data:
         {
           "title": "ISR Shrinks & Expands (rate/s)",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 74},
+          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 82},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1660,7 +1755,7 @@ data:
         {
           "title": "Leader Count per Broker",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 74},
+          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 82},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1676,7 +1771,7 @@ data:
         {
           "title": "Replication Bytes In (rate/s)",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 82},
+          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 90},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1693,7 +1788,7 @@ data:
         {
           "title": "Replication Bytes Out (rate/s)",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 82},
+          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 90},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1710,7 +1805,7 @@ data:
         {
           "title": "Reassignment Bytes In (rate/s)",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 82},
+          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 90},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1728,7 +1823,7 @@ data:
           "title": "Replica Fetcher Lag (by topic)",
           "description": "Sum of replica fetcher lag per user topic across all partitions. Measures how far behind follower replicas are from the leader.",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 12, "x": 0, "y": 90},
+          "gridPos": {"h": 8, "w": 12, "x": 0, "y": 98},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1746,7 +1841,7 @@ data:
           "title": "Replica Fetcher Max Lag",
           "description": "Maximum single-partition replica fetcher lag per broker",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 12, "x": 12, "y": 90},
+          "gridPos": {"h": 8, "w": 12, "x": 12, "y": 98},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1760,11 +1855,11 @@ data:
             {"expr": "max by (instance) (kafka_server_replicafetchermanager_maxlag_value{instance=~\"$instance\"})", "legendFormat": "{{instance}}"}
           ]
         },
-        {"title": "Leader Elections", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 98}, "collapsed": false},
+        {"title": "Leader Elections", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 106}, "collapsed": false},
         {
           "title": "Leader Election Rate",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 99},
+          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 107},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1782,7 +1877,7 @@ data:
           "title": "Unclean Leader Elections (rate/s)",
           "description": "Non-zero values indicate data loss risk \u2014 an unclean leader was elected",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 99},
+          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 107},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1802,7 +1897,7 @@ data:
           "title": "Preferred Replica Imbalance",
           "description": "Number of partitions where the leader is not the preferred replica",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 99},
+          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 107},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1816,11 +1911,11 @@ data:
             {"expr": "kafka_controller_kafkacontroller_preferredreplicaimbalancecount_value{instance=~\"$instance\"}", "legendFormat": "{{instance}}"}
           ]
         },
-        {"title": "Topic-Level Throughput", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 107}, "collapsed": false},
+        {"title": "Topic-Level Throughput", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 115}, "collapsed": false},
         {
           "title": "Bytes In by Topic (rate/s)",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 108},
+          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 116},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1836,7 +1931,7 @@ data:
         {
           "title": "Bytes Out by Topic (rate/s)",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 108},
+          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 116},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1852,7 +1947,7 @@ data:
         {
           "title": "Messages In by Topic (rate/s)",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 108},
+          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 116},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1865,12 +1960,12 @@ data:
             {"expr": "sum by (topic) (rate(kafka_server_brokertopicmetrics_messagesinpersec_count{topic!=\"\", instance=~\"$instance\"}[1m]))", "legendFormat": "{{topic}}"}
           ]
         },
-        {"title": "Consumer Groups & Lag", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 116}, "collapsed": false},
+        {"title": "Consumer Groups & Lag", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 124}, "collapsed": false},
         {
           "title": "Group Rebalance Rate",
           "description": "Rate of consumer and share group rebalances",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 117},
+          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 125},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1889,7 +1984,7 @@ data:
           "title": "Partition Log End Offset (by topic)",
           "description": "Highest offset per partition \u2014 useful to observe partition growth rate",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 117},
+          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 125},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1906,7 +2001,7 @@ data:
           "title": "Consumer Group States",
           "description": "Number of consumer groups in each state over time",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 117},
+          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 125},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1924,11 +2019,11 @@ data:
             {"expr": "sum(kafka_server_group_coordinator_metrics_consumer_group_count{state=\"Dead\", instance=~\"$instance\"})", "legendFormat": "dead"}
           ]
         },
-        {"title": "Share Groups", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 125}, "collapsed": false},
+        {"title": "Share Groups", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 133}, "collapsed": false},
         {
           "title": "Share Fetch - Total Time (ms)",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 126},
+          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 134},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1947,7 +2042,7 @@ data:
           "title": "Share Fetch - Time Breakdown Mean (ms)",
           "description": "Average time spent in each phase of a ShareFetch request",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 126},
+          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 134},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1968,7 +2063,7 @@ data:
           "title": "Share Fetch - Queue & Remote p99 (ms)",
           "description": "p99 queue wait and remote time for ShareFetch requests",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 126},
+          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 134},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -1988,7 +2083,7 @@ data:
           "title": "Share Request Rates",
           "description": "Request rate for ShareFetch and ShareAcknowledge operations",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 134},
+          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 142},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2007,7 +2102,7 @@ data:
           "title": "Share Fetch/Ack Throughput",
           "description": "Broker-level share fetch and acknowledge request rates",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 134},
+          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 142},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2025,7 +2120,7 @@ data:
           "title": "Failed Share Requests",
           "description": "Rate of failed share fetch and acknowledge requests",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 134},
+          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 142},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2045,7 +2140,7 @@ data:
         {
           "title": "Share Acknowledge - Total Time (ms)",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 142},
+          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 150},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2063,7 +2158,7 @@ data:
         {
           "title": "Share Acknowledge - Time Breakdown Mean (ms)",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 142},
+          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 150},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2084,7 +2179,7 @@ data:
           "title": "Share Purgatory Size",
           "description": "Requests waiting in the ShareFetch delayed operation purgatory",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 142},
+          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 150},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2103,7 +2198,7 @@ data:
           "title": "Share Group States",
           "description": "Number of share groups in each state over time",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 12, "x": 0, "y": 150},
+          "gridPos": {"h": 8, "w": 12, "x": 0, "y": 158},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2123,7 +2218,7 @@ data:
           "title": "Share Group Rebalance Rate",
           "description": "Rate of share group rebalances",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 12, "x": 12, "y": 150},
+          "gridPos": {"h": 8, "w": 12, "x": 12, "y": 158},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2137,12 +2232,12 @@ data:
             {"expr": "sum(kafka_server_group_coordinator_metrics_share_group_rebalance_rate{instance=~\"$instance\"})", "legendFormat": "rebalance/s"}
           ]
         },
-        {"title": "Share Partition Metrics", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 158}, "collapsed": false},
+        {"title": "Share Partition Metrics", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 166}, "collapsed": false},
         {
           "title": "Share Fetch Lock Time (ms)",
           "description": "Time spent acquiring locks during share fetch, per partition",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 159},
+          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 167},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2160,7 +2255,7 @@ data:
           "title": "Share Fetch Lock Ratio (%)",
           "description": "Percentage of fetch time spent on lock acquisition, per partition",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 159},
+          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 167},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2178,7 +2273,7 @@ data:
           "title": "In-Flight Batch Message Count",
           "description": "Messages currently in-flight per share partition",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 159},
+          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 167},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2196,7 +2291,7 @@ data:
           "title": "In-Flight Messages",
           "description": "Total messages currently in-flight per share partition",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 167},
+          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 175},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2213,7 +2308,7 @@ data:
           "title": "In-Flight Batches",
           "description": "Total batches currently in-flight per share partition",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 167},
+          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 175},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2226,11 +2321,11 @@ data:
             {"expr": "sum by (group) (kafka_server_sharepartitionmetrics_value{name=\"InFlightBatchCount\", instance=~\"$instance\", group=~\"$share_group\"})", "legendFormat": "{{group}}"}
           ]
         },
-        {"title": "Request Errors", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 175}, "collapsed": false},
+        {"title": "Request Errors", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 183}, "collapsed": false},
         {
           "title": "Failed Requests (rate/s)",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 176},
+          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 184},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2249,7 +2344,7 @@ data:
         {
           "title": "Request Errors by Type (rate/s)",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 176},
+          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 184},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2267,7 +2362,7 @@ data:
           "title": "Request Bytes (mean)",
           "description": "Mean request payload size by request type, per 1-minute window. With broker and controller in one process, FetchFollower also counts the KRaft voters' fetches to the quorum leader (long polls).",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 176},
+          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 184},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2282,11 +2377,11 @@ data:
             {"expr": "(kafka_network_requestmetrics_requestbytes_mean{request=\"FetchFollower\", instance=~\"$instance\"} * kafka_network_requestmetrics_requestbytes_count{request=\"FetchFollower\", instance=~\"$instance\"} - kafka_network_requestmetrics_requestbytes_mean{request=\"FetchFollower\", instance=~\"$instance\"} offset 1m * kafka_network_requestmetrics_requestbytes_count{request=\"FetchFollower\", instance=~\"$instance\"} offset 1m) / ((kafka_network_requestmetrics_requestbytes_count{request=\"FetchFollower\", instance=~\"$instance\"} - kafka_network_requestmetrics_requestbytes_count{request=\"FetchFollower\", instance=~\"$instance\"} offset 1m) > 0)", "legendFormat": "FetchFollower {{instance}}"}
           ]
         },
-        {"title": "Log & Disk", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 184}, "collapsed": false},
+        {"title": "Log & Disk", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 192}, "collapsed": false},
         {
           "title": "Log Flush Rate (flushes/s)",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 12, "x": 0, "y": 185},
+          "gridPos": {"h": 8, "w": 12, "x": 0, "y": 193},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2302,7 +2397,7 @@ data:
         {
           "title": "Log Flush Time (ms)",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 12, "x": 12, "y": 185},
+          "gridPos": {"h": 8, "w": 12, "x": 12, "y": 193},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2317,11 +2412,11 @@ data:
             {"expr": "kafka_log_logflushstats_logflushrateandtimems_999thpercentile{instance=~\"$instance\"}", "legendFormat": "p99.9 {{instance}}"}
           ]
         },
-        {"title": "JVM Memory", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 193}, "collapsed": false},
+        {"title": "JVM Memory", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 201}, "collapsed": false},
         {
           "title": "Heap Memory",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 194},
+          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 202},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2339,7 +2434,7 @@ data:
         {
           "title": "Heap Memory Pools",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 194},
+          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 202},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2355,7 +2450,7 @@ data:
         {
           "title": "Non-Heap & Buffer Pools",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 194},
+          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 202},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2370,12 +2465,12 @@ data:
             {"expr": "jvm_buffer_pool_used_bytes{pool=\"mapped\", instance=~\"$instance\"}", "legendFormat": "mapped buffers {{instance}}"}
           ]
         },
-        {"title": "JVM GC & Threads", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 202}, "collapsed": false},
+        {"title": "JVM GC & Threads", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 210}, "collapsed": false},
         {
           "title": "GC Pause Time (rate s/s)",
           "description": "Fraction of time spent in GC \u2014 values approaching 1.0 indicate GC pressure",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 203},
+          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 211},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2393,7 +2488,7 @@ data:
         {
           "title": "GC Pause Count (rate/s)",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 203},
+          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 211},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2411,7 +2506,7 @@ data:
         {
           "title": "Threads by State",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 203},
+          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 211},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2424,12 +2519,12 @@ data:
             {"expr": "sum by (state) (jvm_threads_state{state=~\"RUNNABLE|BLOCKED|WAITING|TIMED_WAITING\", instance=~\"$instance\"})", "legendFormat": "{{state}}"}
           ]
         },
-        {"title": "Process", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 211}, "collapsed": false},
+        {"title": "Process", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 219}, "collapsed": false},
         {
           "title": "Process CPU (rate s/s)",
           "description": "CPU seconds consumed per second \u2014 1.0 = one full core",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 212},
+          "gridPos": {"h": 8, "w": 8, "x": 0, "y": 220},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2445,7 +2540,7 @@ data:
         {
           "title": "Process Resident Memory",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 212},
+          "gridPos": {"h": 8, "w": 8, "x": 8, "y": 220},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2462,7 +2557,7 @@ data:
         {
           "title": "Open File Descriptors",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 212},
+          "gridPos": {"h": 8, "w": 8, "x": 16, "y": 220},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2476,12 +2571,12 @@ data:
             {"expr": "process_max_fds{instance=~\"$instance\"}", "legendFormat": "max {{instance}}"}
           ]
         },
-        {"title": "Purgatory", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 220}, "collapsed": false},
+        {"title": "Purgatory", "type": "row", "gridPos": {"h": 1,"w": 24,"x": 0,"y": 228}, "collapsed": false},
         {
           "title": "Purgatory Size",
           "description": "Number of requests waiting in delayed operation purgatory",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 12, "x": 0, "y": 221},
+          "gridPos": {"h": 8, "w": 12, "x": 0, "y": 229},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {
@@ -2499,7 +2594,7 @@ data:
           "title": "Delayed Operations",
           "description": "Number of delayed operations currently pending",
           "type": "timeseries",
-          "gridPos": {"h": 8, "w": 12, "x": 12, "y": 221},
+          "gridPos": {"h": 8, "w": 12, "x": 12, "y": 229},
           "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
           "fieldConfig": {
             "defaults": {

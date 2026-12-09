@@ -53,12 +53,18 @@ public final class TopicReuse {
 
     /**
      * The fewest records a complete build of the point's backlog holds: the
-     * build stops once records x messageSize x consumer groups reaches
-     * backlogSizeGB.
+     * build stops once records x consumer groups reaches {@code backlogMessages}
+     * (when set), or records x messageSize x consumer groups reaches
+     * {@code backlogSizeGB}.
      */
     public static long minRecords(TestPoint point) {
-        long target = (long) (point.drainBacklogConfig().backlogSizeGB * 1_000_000_000.0);
-        long bytesPerRecord = (long) point.messageSize() * Math.max(1, point.consumerGroupsPerTopic());
+        DrainBacklogConfig dbc = point.drainBacklogConfig();
+        long groups = Math.max(1, point.consumerGroupsPerTopic());
+        if (dbc.backlogMessages > 0) {
+            return (dbc.backlogMessages + groups - 1) / groups;
+        }
+        long target = (long) (dbc.backlogSizeGB * 1_000_000_000.0);
+        long bytesPerRecord = (long) point.messageSize() * groups;
         return (target + bytesPerRecord - 1) / bytesPerRecord;
     }
 

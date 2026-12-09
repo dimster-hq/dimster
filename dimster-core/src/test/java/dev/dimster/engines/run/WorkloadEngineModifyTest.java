@@ -3,11 +3,11 @@ package dev.dimster.engines.run;
 import dev.dimster.ConsumerProcMode;
 import dev.dimster.ConsumerType;
 import dev.dimster.ProducerRateSchedule;
-import dev.dimster.datagen.DatasetResolver;
-import dev.dimster.datagen.ResolvedDataset;
 import dev.dimster.ScenarioExpander.TestPoint;
 import dev.dimster.coordinator.ModifyRequest;
 import dev.dimster.coordinator.ModifyResult;
+import dev.dimster.datagen.spec.DatasetResolver;
+import dev.dimster.datagen.spec.ResolvedDataset;
 import dev.dimster.kafka.KafkaConfig;
 import dev.dimster.utils.distributor.MessageDistributorType;
 import dev.dimster.worker.Worker;
@@ -587,8 +587,8 @@ public class WorkloadEngineModifyTest {
         // The payload dataset at the new size is set first, so the restart picks it up.
         assertTrue("the new payload dataset should be set before producers restart",
                 worker.datasetAtRestart != null && worker.datasetAtRestart.isPayloadDataset());
-        assertEquals(List.of(1999, 1999), List.of(worker.datasetAtRestart.columns().get(0).minLength(),
-                worker.datasetAtRestart.columns().get(0).maxLength()));
+        assertEquals(List.of(1999, 1999), List.of(worker.datasetAtRestart.fields().get(0).minLength(),
+                worker.datasetAtRestart.fields().get(0).maxLength()));
         // Then producers restarted (existing ones, both kept).
         assertTrue("restartProducers should have been called",
                 worker.lastRestartedProducers != null

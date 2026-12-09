@@ -1,9 +1,9 @@
 package dev.dimster;
 
 import dev.dimster.datagen.DatasetGenerator;
-import dev.dimster.datagen.DatasetResolver;
-import dev.dimster.datagen.DatasetSpec;
-import dev.dimster.datagen.ResolvedDataset;
+import dev.dimster.datagen.spec.DatasetResolver;
+import dev.dimster.datagen.spec.DatasetSpec;
+import dev.dimster.datagen.spec.ResolvedDataset;
 import dev.dimster.engines.drainbacklog.DrainBacklogConfig;
 import dev.dimster.engines.drainbacklog.DrainBacklogDimensions;
 import dev.dimster.engines.explore.ExploreDimensions;
@@ -72,7 +72,7 @@ public class ScenarioExpander {
             } else {
                 sb.append(", dataset=").append(dataset.preset() != null ? dataset.preset() : "custom")
                   .append("/").append(dataset.format())
-                  .append(" (").append(dataset.columns().size()).append(" columns)");
+                  .append(" (").append(dataset.fields().size()).append(" fields)");
             }
             sb.append(", messageDistributor=").append(messageDistributor);
             if (producerRateSchedule != null) {
@@ -103,11 +103,17 @@ public class ScenarioExpander {
                 }
             }
             if (drainBacklogConfig != null) {
-                sb.append("\n    DrainBacklog: backlogSizeGB=").append(drainBacklogConfig.backlogSizeGB)
-                  .append(", backlogProducerRate=").append(drainBacklogConfig.backlogProducerRate)
+                sb.append("\n    DrainBacklog: ");
+                if (drainBacklogConfig.backlogMessages > 0) {
+                    sb.append("backlogMessages=").append(drainBacklogConfig.backlogMessages);
+                } else {
+                    sb.append("backlogSizeGB=").append(drainBacklogConfig.backlogSizeGB);
+                }
+                sb.append(", backlogProducerRate=").append(drainBacklogConfig.backlogProducerRate)
                   .append(", buildRate=").append(drainBacklogConfig.buildRate)
                   .append(", sampleRateMillis=").append(drainBacklogConfig.sampleRateMillis)
-                  .append(", drainTimeoutMinutes=").append(drainBacklogConfig.drainTimeoutMinutes);
+                  .append(", drainTimeoutMinutes=").append(drainBacklogConfig.drainTimeoutMinutes)
+                  .append(", drainIdleSeconds=").append(drainBacklogConfig.drainIdleSeconds);
             }
             if (runConfig != null) {
                 sb.append("\n    Run: testDurationMinutes=").append(runConfig.testDurationMinutes)
@@ -226,6 +232,9 @@ public class ScenarioExpander {
     public static List<TestPoint> expand(BaseWorkload base, List<Scenario> scenarios,
                                           KafkaConfig fileConfig, DrainBacklogConfig drainDefaults,
                                           ExploreConfig exploreDefaults, RunConfig runDefaults) {
+        if (drainDefaults != null) {
+            drainDefaults.validateWorkload();
+        }
         if (scenarios == null || scenarios.isEmpty()) {
             return List.of(fromBase(base, fileConfig, drainDefaults, exploreDefaults, runDefaults));
         }
@@ -309,7 +318,10 @@ public class ScenarioExpander {
         List<Double> rate = resolveDouble(scenario.producerRate, base.producerRate);
         List<ProducerRateSchedule> rateSchedule = resolveNullable(
                 scenario.producerRateSchedule, base.producerRateSchedule);
-        List<DatasetSpec> datasets = resolveNullable(scenario.dataset, base.dataset);
+        // A scenario's datasets are merged onto the base dataset, like its kafkaConfig.
+        List<DatasetSpec> datasets = resolveNullable(scenario.dataset == null || base.dataset == null
+                ? scenario.dataset
+                : scenario.dataset.stream().map(base.dataset::mergedWith).toList(), base.dataset);
         List<MessageDistributorType> keyDist = resolve(scenario.messageDistributor, base.messageDistributor);
         List<Double> keyDistSkew = resolveDouble(scenario.messageDistributorSkew, base.messageDistributorSkew);
         List<ConsumerType> consType = resolve(scenario.consumerType, base.consumerType);
@@ -328,16 +340,26 @@ public class ScenarioExpander {
             drainDims.validate(effectiveName);
         }
         List<Double> drainBacklogSize = null;
+        List<Long> drainBacklogMessages = null;
         List<Integer> drainProducerRate = null;
         List<Integer> drainBuildRate = null;
         List<Integer> drainSampleRate = null;
         List<Integer> drainTimeout = null;
+        List<Integer> drainIdle = null;
         if (drainDefaults != null) {
             drainBacklogSize = resolveDouble(drainDims != null ? drainDims.backlogSizeGB : null, drainDefaults.backlogSizeGB);
+            // If a scenario sets backlogSizeGB without backlogMessages, don't let an inherited
+            // workload-level backlogMessages silently override the scenario's backlogSizeGB.
+            boolean scenarioOverridesSizeGBOnly = drainDims != null
+                    && drainDims.backlogSizeGB != null && !drainDims.backlogSizeGB.isEmpty()
+                    && (drainDims.backlogMessages == null || drainDims.backlogMessages.isEmpty());
+            drainBacklogMessages = resolve(drainDims != null ? drainDims.backlogMessages : null,
+                    scenarioOverridesSizeGBOnly ? 0L : drainDefaults.backlogMessages);
             drainProducerRate = resolve(drainDims != null ? drainDims.backlogProducerRate : null, drainDefaults.backlogProducerRate);
             drainBuildRate = resolve(drainDims != null ? drainDims.buildRate : null, drainDefaults.buildRate);
             drainSampleRate = resolve(drainDims != null ? drainDims.sampleRateMillis : null, drainDefaults.sampleRateMillis);
             drainTimeout = resolve(drainDims != null ? drainDims.drainTimeoutMinutes : null, drainDefaults.drainTimeoutMinutes);
+            drainIdle = resolve(drainDims != null ? drainDims.drainIdleSeconds : null, drainDefaults.drainIdleSeconds);
         }
 
         // Validate explore dimensions internally before resolving against defaults.
@@ -412,7 +434,8 @@ public class ScenarioExpander {
                 msgSize, rate, rateSchedule, datasets, keyDist, keyDistSkew, consType, procMsMin, procMsMax,
                 procParallelism);
         if (drainDefaults != null) {
-            n = maxLength(n, drainBacklogSize, drainProducerRate, drainBuildRate, drainSampleRate, drainTimeout);
+            n = maxLength(n, drainBacklogSize, drainBacklogMessages, drainProducerRate, drainBuildRate,
+                    drainSampleRate, drainTimeout, drainIdle);
         }
         if (exploreDefaults != null) {
             n = maxLength(n, explPercentile, explThresholdMs, explSustainLeniency, explPublishDelay,
@@ -475,10 +498,12 @@ public class ScenarioExpander {
 
         if (drainDefaults != null) {
             validate(effectiveName, n, "drainBacklogConfig.backlogSizeGB", drainBacklogSize);
+            validate(effectiveName, n, "drainBacklogConfig.backlogMessages", drainBacklogMessages);
             validate(effectiveName, n, "drainBacklogConfig.backlogProducerRate", drainProducerRate);
             validate(effectiveName, n, "drainBacklogConfig.buildRate", drainBuildRate);
             validate(effectiveName, n, "drainBacklogConfig.sampleRateMillis", drainSampleRate);
             validate(effectiveName, n, "drainBacklogConfig.drainTimeoutMinutes", drainTimeout);
+            validate(effectiveName, n, "drainBacklogConfig.drainIdleSeconds", drainIdle);
         }
         if (exploreDefaults != null) {
             validate(effectiveName, n, "exploreConfig.e2eLatencyPercentile", explPercentile);
@@ -549,11 +574,14 @@ public class ScenarioExpander {
             if (drainDefaults != null) {
                 pointDrainConfig = new DrainBacklogConfig();
                 pointDrainConfig.backlogSizeGB = getDouble(drainBacklogSize, i);
+                pointDrainConfig.backlogMessages = get(drainBacklogMessages, i);
                 pointDrainConfig.backlogProducerRate = get(drainProducerRate, i);
                 pointDrainConfig.buildRate = get(drainBuildRate, i);
                 pointDrainConfig.sampleRateMillis = get(drainSampleRate, i);
                 pointDrainConfig.drainTimeoutMinutes = get(drainTimeout, i);
+                pointDrainConfig.drainIdleSeconds = get(drainIdle, i);
                 pointDrainConfig.warmup = drainDefaults.warmup;
+                pointDrainConfig.validate(effectiveName);
             }
 
             // Build a fully resolved RunConfig for this test point
@@ -641,6 +669,9 @@ public class ScenarioExpander {
         if (flink != null) {
             merged = flink.applyConsumerDefaults(merged);
             flink.applySourceDefaults(merged);
+        }
+        if (drainDefaults != null) {
+            drainDefaults.validate("default");
         }
         return new TestPoint(
                 "default", 0, 1, label, 0, 1,
@@ -737,9 +768,9 @@ public class ScenarioExpander {
                                           int messageSize, MessageDistributorType distributor,
                                           boolean messageSizeSwept) {
         if (spec == null) {
-            if (distributor == MessageDistributorType.KEY_COLUMN) {
+            if (distributor == MessageDistributorType.KEY_FIELD) {
                 throw new IllegalArgumentException(
-                        "Scenario '%s': messageDistributor KEY_COLUMN requires a dataset with a keyColumn"
+                        "Scenario '%s': messageDistributor KEY_FIELD requires a dataset with a keyField"
                                 .formatted(scenarioName));
             }
             try {
@@ -759,10 +790,10 @@ public class ScenarioExpander {
                     "Scenario '%s': messageSize does not apply when a dataset is set (record sizes follow from the data)"
                             .formatted(scenarioName));
         }
-        boolean keyColumn = dataset.keyColumn() != null;
-        if (keyColumn != (distributor == MessageDistributorType.KEY_COLUMN)) {
+        boolean keyField = dataset.keyField() != null;
+        if (keyField != (distributor == MessageDistributorType.KEY_FIELD)) {
             throw new IllegalArgumentException(
-                    "Scenario '%s': dataset keyColumn and messageDistributor KEY_COLUMN must be used together"
+                    "Scenario '%s': dataset keyField and messageDistributor KEY_FIELD must be used together"
                             .formatted(scenarioName));
         }
         return dataset;

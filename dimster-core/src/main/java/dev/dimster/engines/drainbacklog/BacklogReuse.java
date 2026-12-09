@@ -15,7 +15,9 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -62,9 +64,10 @@ public final class BacklogReuse {
 
     /** DrainBacklogConfig fields that only affect the drain. */
     static final Set<String> DRAIN_SIDE_DRAIN_FIELDS = Set.of(
-            "sampleRateMillis", "drainTimeoutMinutes", "backlogProducerRate",
+            "sampleRateMillis", "drainTimeoutMinutes", "drainIdleSeconds", "backlogProducerRate",
             // Workload-level settings, not properties of the backlog.
-            "warmup", "reuseBacklog", "reuseTopic", "settleTimeoutMinutes");
+            "warmup", "reuseBacklog", "reuseTopic", "preBuildBacklogs",
+            "preBuildBacklogCooldownSeconds", "settleTimeoutMinutes");
 
     /**
      * commonConfig keys that only say how to reach the cluster. The CLI
@@ -102,6 +105,13 @@ public final class BacklogReuse {
         }
         if (tree.get("drainBacklogConfig") instanceof ObjectNode drain) {
             drain.remove(DRAIN_SIDE_DRAIN_FIELDS);
+            // Keep only the active sizing target so existing backlogSizeGB hashes stay
+            // unchanged and backlogMessages workloads ignore an unused backlogSizeGB.
+            if (point.drainBacklogConfig().backlogMessages > 0) {
+                drain.remove("backlogSizeGB");
+            } else {
+                drain.remove("backlogMessages");
+            }
         }
         try {
             // Via plain maps, so map-valued settings (e.g. topicConfig) are key-sorted too.
@@ -125,6 +135,48 @@ public final class BacklogReuse {
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    /** One distinct backlog to ensure upfront, paired with the first test point that uses it. */
+    public record PreBuildEntry(String identity, int firstTestPoint) {}
+
+    /**
+     * Distinct backlogs needed by test points from {@code startIndex} onward,
+     * in first-appearance order. Used by {@code preBuildBacklogs} to build
+     * every distinct backlog once before any warm-up or test point runs.
+     */
+    public static List<PreBuildEntry> preBuildPlan(List<String> identities, int startIndex) {
+        List<PreBuildEntry> plan = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (int i = Math.max(0, startIndex); i < identities.size(); i++) {
+            String id = identities.get(i);
+            if (seen.add(id)) {
+                plan.add(new PreBuildEntry(id, i));
+            }
+        }
+        return plan;
+    }
+
+    /**
+     * Backlog identities to keep on the cluster after test point {@code completedIndex}
+     * finishes. Without {@code preBuild}, only the just-used backlog is kept and only
+     * when the immediately following point shares it. With {@code preBuild}, every
+     * identity needed by any later test point is kept until its last drain finishes.
+     */
+    public static Set<String> retainedIdentitiesAfter(List<String> identities, int completedIndex, boolean preBuild) {
+        int next = completedIndex + 1;
+        if (next >= identities.size()) {
+            return Set.of();
+        }
+        if (!preBuild) {
+            String current = identities.get(completedIndex);
+            return current.equals(identities.get(next)) ? Set.of(current) : Set.of();
+        }
+        Set<String> needed = new LinkedHashSet<>();
+        for (int j = next; j < identities.size(); j++) {
+            needed.add(identities.get(j));
+        }
+        return needed;
     }
 
     /**
@@ -161,12 +213,12 @@ public final class BacklogReuse {
 
     /**
      * Records appended to a backlog after it was recorded that still leave it
-     * fit to drain, as a fraction of its recorded records. Covers sends that
-     * were still in flight when the build's producers were paused, which land
+     * fit to drain, as a fraction of its recorded records. Covers any late
+     * arrivals (for example replication catching up under {@code acks=1})
      * after the backlog is recorded. Anything more means something else wrote
      * to the backlog's topics.
      */
-    static final double MAX_APPENDED_FRACTION = 0.0005;
+    static final double MAX_APPENDED_FRACTION = 0.01;
 
     /** Whether a recorded backlog can still be drained: see {@link #checkIntact}. */
     public sealed interface Integrity {}
@@ -218,10 +270,17 @@ public final class BacklogReuse {
         long allowed = (long) (backlog.records * MAX_APPENDED_FRACTION);
         if (appended > allowed) {
             return new NotIntact(appended + " records were appended since it was recorded, more than the "
-                    + allowed + " allowed (" + String.format(Locale.ROOT, "%.2f", MAX_APPENDED_FRACTION * 100)
+                    + allowed + " allowed (" + formatPercent(MAX_APPENDED_FRACTION)
                     + "% of its " + backlog.records + " records)");
         }
         return new Intact(appended, endOffsets);
+    }
+
+    private static String formatPercent(double fraction) {
+        double pct = fraction * 100.0;
+        return pct == Math.rint(pct)
+                ? String.format(Locale.ROOT, "%.0f", pct)
+                : String.format(Locale.ROOT, "%.2f", pct);
     }
 
     /** Why records are missing from the start of a backlog's partitions, or empty when none are. */
